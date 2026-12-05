@@ -1,7 +1,6 @@
-from fractions import Fraction
 import os
+import re
 import time
-import cv2
 import numpy as np
 import torch
 import einops
@@ -9,6 +8,18 @@ from PIL import Image
 from modules import shared, errors ,timer, rife, processing
 from modules.logger import log
 from modules.video_models.video_utils import check_av
+from modules.video_models.video_upscale import upscale_video
+from modules.video_models.video_writer import open_video_writer, rejected_options
+
+
+def get_audio_rate(p=None, default: int = 24000) -> int:
+    # pipeline output wins when it reports a rate, else the loaded vocoder: LTX-2.0 runs at 24k,
+    # 2.3 and 2.5 at 48k, and muxing at the wrong rate shifts the pitch
+    rate = getattr(p, 'audio_sampling_rate', None) if p is not None else None
+    if not rate:
+        vocoder = getattr(shared.sd_model, 'vocoder', None)
+        rate = getattr(getattr(vocoder, 'config', None), 'output_sampling_rate', None)
+    return int(rate) if rate else default
 
 
 def get_video_filename(p:processing.StableDiffusionProcessingVideo):
@@ -23,11 +34,10 @@ def get_video_filename(p:processing.StableDiffusionProcessingVideo):
         dirname = os.path.join(base_path, dirname, dirfile)
     else:
         dirname = base_path
-    if not os.path.exists(dirname):
-        os.makedirs(dirname, exist_ok=True)
     filename = os.path.join(dirname, filename)
+    filename = namegen.sanitize(filename, base=base_path) # before numbering and folder creation, so both see the folder that is used
     filename = namegen.sequence(filename)
-    filename = namegen.sanitize(filename)
+    os.makedirs(os.path.dirname(filename), exist_ok=True)
     return filename
 
 
@@ -59,6 +69,9 @@ def create_video_metadata(p: processing.StableDiffusionProcessingVideo | None, m
     metadata = metadata.copy() if metadata is not None else {}
     if not shared.opts.image_metadata:
         return metadata
+    title = os.path.basename(filename) if filename else 'SD.Next video'
+    metadata.setdefault('title', title)
+    metadata.setdefault('encoder', 'SD.Next')
     if p is None:
         return metadata
     try:
@@ -70,9 +83,6 @@ def create_video_metadata(p: processing.StableDiffusionProcessingVideo | None, m
         info = getattr(p, 'prompt', '') or ''
     if len(info) == 0:
         return metadata
-    title = os.path.basename(filename) if filename else 'SD.Next video'
-    metadata.setdefault('title', title)
-    metadata.setdefault('encoder', 'SD.Next')
     metadata.setdefault('comment', info)
     metadata.setdefault('description', info)
     return metadata
@@ -103,121 +113,55 @@ def numpy_to_tensor(images):
     return tensor
 
 
-def add_audio_stream(container, audio_sample_rate: int):
-    # Must be registered before the first container.mux(); avformat_write_header runs there
-    # and freezes the stream set, after which new streams have time_base=0/0.
-    audio_stream = container.add_stream("aac", rate=audio_sample_rate)
-    audio_stream.codec_context.sample_rate = audio_sample_rate
-    audio_stream.codec_context.layout = "stereo"
-    audio_stream.codec_context.time_base = Fraction(1, audio_sample_rate)
-    log.debug(f'Audio: codec={audio_stream.codec_context.name} rate={audio_stream.codec_context.sample_rate} layout={audio_stream.codec_context.layout} base={audio_stream.codec_context.time_base}')
-    return audio_stream
-
-
-def write_audio(
-    container,
-    audio_stream,
-    samples: torch.Tensor,
-    audio_sample_rate: int,
-) -> None:
-    av = check_av()
-    audio_stream.codec_context.format = "fltp"
-    if samples.ndim == 1:
-        samples = samples[:, None]
-    if samples.shape[1] != 2 and samples.shape[0] == 2:
-        samples = samples.T
-    if samples.shape[1] != 2:
-        raise ValueError(f"Expected samples with 2 channels; got shape {samples.shape}.")
-    if samples.dtype != torch.int16:
-        samples = torch.clip(samples, -1.0, 1.0)
-        samples = (samples * 32767.0).to(torch.int16)
-    audio_frames = av.AudioFrame.from_ndarray(
-        samples.contiguous().reshape(1, -1).cpu().numpy(),
-        format="s16",
-        layout="stereo",
-    )
-    audio_frames.sample_rate = audio_sample_rate
-    audio_resampler = av.audio.resampler.AudioResampler(
-        format=audio_stream.codec_context.format,
-        layout=audio_stream.codec_context.layout,
-        rate=audio_stream.codec_context.sample_rate,
-    )
-    pts = 0
-    for resampled in audio_resampler.resample(audio_frames):
-        resampled.pts = resampled.pts or 0
-        resampled.sample_rate = audio_frames.sample_rate
-        packets = audio_stream.encode(resampled)
-        for packet in packets:
-            container.mux(packet)
-        pts += resampled.samples
-    for packet in audio_stream.encode():
-        container.mux(packet)
-
-
 def atomic_save_video(
     filename: str,
     tensor: torch.Tensor,
     audio: torch.Tensor | None = None,
     fps: float = 24,
     codec: str = "libx264",
-    pix_fmt: str = "yuv420p",
+    pix_fmt: str | None = None,
     options: str = "",
-    aac: int = 24000,
+    sample_rate: int = 24000,
     metadata: dict | None = None,
     pbar=None,
 ):
-    if metadata is None:
-        metadata = {}
-    av = check_av()
-    if av is None or av is False:
+    if check_av() is None:
         log.error('Video: ffmpeg/av not available')
-        return
-
-    savejob = shared.state.begin('Save video')
+        return False
     frames, height, width, _channels = tensor.shape
-    rate = round(fps)
-    options_str = options
-    options = {}
-    for option in [option.strip() for option in options_str.split(',')]:
-        if '=' in option:
-            key, value = option.split('=', 1)
-        elif ':' in option:
-            key, value = option.split(':', 1)
-        else:
-            continue
-        options[key.strip()] = value.strip()
-    log.info(f'Video: file="{filename}" codec={codec} frames={frames} width={width} height={height} fps={rate} audio={audio is not None} aac={aac} options={options}')
-    video_array = torch.as_tensor(tensor, dtype=torch.uint8).numpy(force=True)
-
-    task = pbar.add_task('encoding', total=frames) if pbar is not None else None
-    if task is not None:
-        pbar.update(task, description='video encoding')
-
-    with av.open(filename, mode="w") as container:
-        for k, v in metadata.items():
-            container.metadata[k] = v
-        stream: av.VideoStream = container.add_stream(codec, rate=rate, options=options)
-        stream.width = video_array.shape[2]
-        stream.height = video_array.shape[1]
-        stream.pix_fmt = pix_fmt
-        audio_stream = add_audio_stream(container, aac) if audio is not None else None
+    has_audio = (audio is not None) and ((torch.is_tensor(audio) or isinstance(audio, np.ndarray)) or (isinstance(audio, dict) and len(audio.get('frames', [])) > 0))
+    audio_rate = None
+    audio_layout = 'stereo'
+    if has_audio:
+        audio_rate = audio.get('sr', sample_rate) if isinstance(audio, dict) else sample_rate
+        audio_layout = audio.get('layout', 'stereo') if isinstance(audio, dict) else 'stereo'
+    savejob = shared.state.record('Save video')
+    writer = None
+    try:
+        writer = open_video_writer(filename, width, height, fps, codec, pix_fmt, options, metadata, audio_rate=audio_rate, audio_layout=audio_layout)
+        log.info(f'Video: file="{filename}" codec={writer.codec} pix_fmt={writer.pix_fmt} frames={frames} width={writer.width} height={writer.height} fps={writer.rate} audio={audio is not None} sample_rate={sample_rate} options={writer.options}')
+        video_array = torch.as_tensor(tensor, dtype=torch.uint8).numpy(force=True)
+        task = pbar.add_task('encoding', total=frames) if pbar is not None else None
+        if task is not None:
+            pbar.update(task, description='video encoding')
         for img in video_array:
-            frame = av.VideoFrame.from_ndarray(img, format="rgb24")
-            for packet in stream.encode_lazy(frame):
-                container.mux(packet)
+            writer.write(img)
             if task is not None:
                 pbar.update(task, advance=1)
-        for packet in stream.encode(): # flush
-            container.mux(packet)
-        if audio_stream is not None:
+        if has_audio:
+            writer.write_audio(audio, sample_rate)
+        writer.release()
+        savejob.outputs.append(filename)
+    except Exception:
+        if writer is not None:
             try:
-                write_audio(container, audio_stream, audio, aac)
-            except Exception as e:
-                log.error(f'Video audio encoding: {e}')
-                errors.display(e, 'Audio')
-
-    shared.state.outputs(filename)
-    shared.state.end(savejob)
+                writer.release()
+            except Exception as cleanup_error:
+                log.error(f'Video: file="{filename}" cleanup failed: {cleanup_error}')
+        raise
+    finally:
+        savejob.end()
+    return True
 
 
 def save_thumbnail(video_path, tensor=None):
@@ -243,7 +187,7 @@ def save_video(
     pixels: torch.Tensor | None = None,
     audio: torch.Tensor | None = None,
     binary: bytes | None = None,
-    mp4_fps: int = 24,
+    mp4_fps: float = 24,
     mp4_codec: str = "libx264",
     mp4_opt: str = "",
     mp4_ext: str = "mp4",
@@ -253,6 +197,8 @@ def save_video(
     mp4_thumb: bool = True,  # save thumbnail
     mp4_interpolate: int = 0,  # rife interpolation
     aac_sample_rate: int = 24000,  # audio sample rate
+    upscale_scale: float = 1.0,  # upscale scale
+    upscale_upscaler: str = "",  # upscale upscaler
     stream=None,  # async progress reporting stream
     metadata: dict | None = None,  # metadata for video
     pbar=None,  # progress bar for video
@@ -261,6 +207,13 @@ def save_video(
     if metadata is None:
         metadata = {}
     output_video = None
+    if not re.fullmatch(r'[A-Za-z0-9]+', mp4_ext or ''): # the extension is appended to the output path
+        log.error(f'Video: ext="{mp4_ext}" invalid')
+        return 0, output_video, None
+    rejected = rejected_options(mp4_opt)
+    if rejected:
+        log.error(f'Video: options={rejected} not allowed')
+        return 0, output_video, None
 
     if binary is not None:
         output_filename = get_video_filename(p)
@@ -288,24 +241,51 @@ def save_video(
     if not torch.is_tensor(pixels):
         log.error(f'Video: type={type(pixels)} not a tensor')
         return 0, output_video, None
-    t_save = time.time()
-    if pixels.ndim == 4:
-        pixels = pixels.unsqueeze(0)
-    n, _c, t, h, w = pixels.shape
-    size = pixels.element_size() * pixels.numel()
-    log.debug(f'Video: video={mp4_video} export={mp4_frames} safetensors={mp4_sf} interpolate={mp4_interpolate}')
-    log.debug(f'Video: encode={t} raw={size} latent={pixels.shape} audio={audio.shape if audio is not None else None} fps={mp4_fps} codec={mp4_codec} ext={mp4_ext} options="{mp4_opt}"')
+
     try:
-        preparejob = shared.state.begin('Prepare video')
-        if stream is not None:
-            stream.output_queue.push(('progress', (None, 'Saving video...')))
         if mp4_interpolate > 0 and not getattr(p, 'video_interpolated', False):
+            t_interpolate = time.time()
             x = pixels.squeeze(0).permute(1, 0, 2, 3)
             x = (x.clamp(-1., 1.) + 1.0) * 0.5  # RIFE expects [0, 1]; video pixels are [-1, 1]
             interpolated = rife.interpolate_nchw(x, count=mp4_interpolate+1)
             pixels = torch.stack(interpolated, dim=0)
             pixels = pixels.permute(1, 2, 0, 3, 4)
             pixels = pixels * 2.0 - 1.0
+            timer.process.ts('interpolate', t_interpolate)
+            if p is not None:
+                p.video_interpolated = True
+    except Exception as e:
+        log.error(f'Video interpolate: {e}')
+        errors.display(e, 'video')
+
+    try:
+        if upscale_upscaler is not None and len(upscale_upscaler) > 0 and not getattr(p, 'video_upscaled', False):
+            t_upscale = time.time()
+            pixels = upscale_video(pixels, scale=upscale_scale, upscaler_name=upscale_upscaler)
+            timer.process.ts('upscale', t_upscale)
+            if p is not None:
+                p.video_upscaled = True
+    except Exception as e:
+        log.error(f'Video upscale: {e}')
+        errors.display(e, 'video')
+
+    t_save = time.time()
+    if pixels.ndim == 4:
+        pixels = pixels.unsqueeze(0)
+    n, _c, t, h, w = pixels.shape
+    size = pixels.element_size() * pixels.numel()
+    log.debug(f'Video: video={mp4_video} export={mp4_frames} safetensors={mp4_sf} interpolate={mp4_interpolate}')
+    if hasattr(audio, 'shape'):
+        audio_txt = f'audio={audio.shape} aac={aac_sample_rate}' if audio is not None else 'no audio'
+    elif isinstance(audio, dict):
+        audio_txt = f'audio={audio.get("format", None)} packets={len(audio.get("frames", []))} '
+    else:
+        audio_txt = None
+    log.debug(f'Video: encode={t} tensor={pixels.shape} bytes={size} {audio_txt} fps={mp4_fps} codec={mp4_codec} ext={mp4_ext} options="{mp4_opt}"')
+    try:
+        preparejob = shared.state.record('Prepare video')
+        if stream is not None:
+            stream.output_queue.push(('progress', (None, 'Saving video...')))
 
         if reclamp:
             x = torch.clamp(pixels.float(), -1., 1.) * 127.5 + 127.5
@@ -324,24 +304,24 @@ def save_video(
             fn = f'{output_filename}.safetensors'
             log.info(f'Video export: file="{fn}" type=savetensors shape={x.shape}')
             from safetensors.torch import save_file
-            shared.state.outputs(fn)
+            preparejob.outputs.append(fn)
             save_file({ 'frames': x }, fn, metadata={'format': 'video', 'frames': str(t), 'width': str(w), 'height': str(h), 'fps': str(mp4_fps), 'codec': mp4_codec, 'options': mp4_opt, 'ext': mp4_ext, 'interpolate': str(mp4_interpolate)})
 
         if mp4_frames:
             log.info(f'Video frames: files="{output_filename}-00000.jpg" frames={t} width={w} height={h}')
             for i in range(t):
-                image = cv2.cvtColor(x[i].numpy(), cv2.COLOR_RGB2BGR)
                 fn = f'{output_filename}-{i:05d}.jpg'
-                shared.state.outputs(fn)
-                cv2.imwrite(fn, image)
+                Image.fromarray(x[i].numpy()).save(fn, quality=95) # cv2.imwrite fails without an error on non-ASCII paths on Windows
+                preparejob.outputs.append(fn)
 
-        shared.state.end(preparejob)
+        preparejob.end()
 
         if mp4_video and (mp4_codec != 'none'):
-            output_video = f'{output_filename}.{mp4_ext}'
+            target = f'{output_filename}.{mp4_ext}'
             metadata = create_video_metadata(p, metadata, output_filename)
-            atomic_save_video(output_video, tensor=x, audio=audio, fps=mp4_fps, codec=mp4_codec, options=mp4_opt, aac=aac_sample_rate, metadata=metadata, pbar=pbar)
-            if stream is not None:
+            if atomic_save_video(target, tensor=x, audio=audio, fps=mp4_fps, codec=mp4_codec, options=mp4_opt, sample_rate=aac_sample_rate, metadata=metadata, pbar=pbar):
+                output_video = target
+            if stream is not None and output_video is not None:
                 stream.output_queue.push(('progress', (None, f'Video {os.path.basename(output_video)} | Codec {mp4_codec} | Size {w}x{h}x{t} | FPS {mp4_fps}')))
                 stream.output_queue.push(('file', output_video))
         else:

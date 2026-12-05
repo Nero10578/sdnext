@@ -1,10 +1,12 @@
-from typing import Optional
+from typing import Optional, TYPE_CHECKING
 from threading import Lock
+from types import SimpleNamespace
+import time
+from fastapi.exceptions import HTTPException
 from pydantic import BaseModel, Field # pylint: disable=no-name-in-module
-from fastapi import HTTPException
-from modules import errors, shared, processing_helpers
+from modules import errors, shared, processing_helpers, scripts_manager
 from modules.logger import log
-from modules.api import models, helpers
+from modules.api import models, helpers, script
 from modules.control import run
 
 
@@ -45,24 +47,29 @@ class ItemXYZ(BaseModel):
     include_text: bool = Field(title="Include text", default=False, description="Show generation parameters as text overlay")
 
 
-ReqControl = models.create_model_from_signature(
-    func = run.control_run,
-    model_name = "StableDiffusionProcessingControl",
-    additional_fields = [
-        {"key": "sampler_name", "type": str, "default": "Default"},
-        {"key": "script_name", "type": Optional[str], "default": None},
-        {"key": "script_args", "type": list, "default": []},
-        {"key": "send_images", "type": bool, "default": True},
-        {"key": "save_images", "type": bool, "default": False},
-        {"key": "alwayson_scripts", "type": dict, "default": {}},
-        {"key": "ip_adapter", "type": Optional[list[models.ItemIPAdapter]], "default": None, "exclude": True},
-        {"key": "face", "type": Optional[models.ItemFace], "default": None, "exclude": True},
-        {"key": "control", "type": Optional[list[ItemControl]], "default": [], "exclude": True},
-        {"key": "xyz", "type": Optional[ItemXYZ], "default": None, "exclude": True},
-        {"key": "extra", "type": Optional[dict], "default": {}, "exclude": True},
-        {"key": "init_control", "type": Optional[list], "default": None, "exclude": True},
-    ]
-)
+
+if TYPE_CHECKING:
+    class ReqControl(BaseModel): # tell static type checkers that ReqControl is a BaseModel subclass
+        pass
+else:
+    ReqControl = models.create_model_from_signature(
+        func = run.control_run,
+        model_name = "StableDiffusionProcessingControl",
+        additional_fields = [
+            {"key": "sampler_name", "type": str, "default": "Default"},
+            {"key": "script_name", "type": Optional[str], "default": None},
+            {"key": "script_args", "type": list, "default": []},
+            {"key": "send_images", "type": bool, "default": True},
+            {"key": "save_images", "type": bool, "default": False},
+            {"key": "alwayson_scripts", "type": dict, "default": {}},
+            {"key": "ip_adapter", "type": Optional[list[models.ItemIPAdapter]], "default": None, "exclude": True},
+            {"key": "face", "type": Optional[models.ItemFace], "default": None, "exclude": True},
+            {"key": "control", "type": Optional[list[ItemControl]], "default": [], "exclude": True},
+            {"key": "xyz", "type": Optional[ItemXYZ], "default": None, "exclude": True},
+            {"key": "extra", "type": Optional[dict], "default": {}, "exclude": True},
+            {"key": "init_control", "type": Optional[list], "default": None, "exclude": True},
+        ]
+    )
 if not hasattr(ReqControl, "__config__"):
     ReqControl.__config__ = models.DummyConfig
 
@@ -70,8 +77,11 @@ if not hasattr(ReqControl, "__config__"):
 class ResControl(BaseModel):
     images: list[str] = Field(default=None, title="Images", description="Base64-encoded generated output images")
     processed: list[str] = Field(default=None, title="Processed", description="Base64-encoded preprocessor output images (control maps)")
+    saved_images: list[str] = Field(default_factory=list, exclude=True, title="Saved images", description="Internal paths of saved output images")
     params: dict = Field(default={}, title="Settings", description="Echo of the request parameters used for generation")
     info: str = Field(default="", title="Info", description="Generation info string with seed, sampler, and pipeline details")
+    stats: str = Field(default="", title="Stats", description="HTML-formatted generation performance summary")
+    error: str | None = Field(default=None, title="Error", description="Failure that stopped the job after the returned images; unset when every batch completed")
 
 
 class APIControl:
@@ -80,13 +90,22 @@ class APIControl:
         self.default_script_arg = []
         self.units = []
 
+    def prepare_scripts(self, req: ReqControl):
+        script_runner = scripts_manager.scripts_control
+        if not script_runner.scripts:
+            script_runner.initialize_scripts(is_control=True)
+        if not self.default_script_arg:
+            self.default_script_arg = script.init_default_script_args(script_runner)
+        p_stub = SimpleNamespace(per_script_args={})
+        script.init_script_args(p_stub, req, self.default_script_arg, None, None, script_runner)
+        return p_stub.per_script_args
+
     def sanitize_args(self, args: dict):
         args = vars(args)
         args.pop('sampler_name', None)
         args.pop('alwayson_scripts', None)
         args.pop('face', None)
         args.pop('face_id', None)
-        args.pop('xyz', None)  # not a control_run() kwarg; consumed by prepare_xyz_grid only when set
         args.pop('ip_adapter', None)
         args.pop('save_images', None)
         args.pop('init_control', None)
@@ -94,6 +113,10 @@ class APIControl:
         args.pop('inpaint_full_res', None)
         args.pop('inpaint_full_res_padding', None)
         args.pop('inpainting_mask_invert', None)
+        args.pop('xyz', None)
+        for k, v in args.copy().items():
+            if v is None:
+                args.pop(k, None)
         args['override_script_name'] = args.pop('script_name', None)
         args['override_script_args'] = args.pop('script_args', None)
         return args
@@ -246,6 +269,7 @@ class APIControl:
         self.prepare_face_module(req)
         self.prepare_control(req)
         self.prepare_xyz_grid(req)
+        per_script_args = self.prepare_scripts(req)
 
         # sd_model_checkpoint flows through control_run(**args) into the
         # StableDiffusionProcessingControl constructor, which switches the loaded
@@ -276,13 +300,16 @@ class APIControl:
 
         # run
         with self.queue_lock:
+            shared.mem_mon.reset()
             jobid = shared.state.begin('API-CTL', api=True)
+            started = time.perf_counter()
             output_images = []
             output_processed = []
             output_info = ''
             extra_p_args = {
                 'do_not_save_grid': not req.save_images,
                 'do_not_save_samples': not req.save_images,
+                'per_script_args': per_script_args,
                 **self.prepare_ip_adapter(req),
             }
             # Forward inpainting fields
@@ -310,7 +337,7 @@ class APIControl:
             for item in res:
                 if len(item) > 0 and (isinstance(item[0], list) or item[0] is None): # output_images
                     output_images += item[0] if item[0] is not None else []
-                    # The final yield is a 4-tuple (outputs, blended_image, html, filename)
+                    # The final yield is a 5-tuple (outputs, blended_image, html, filename, info)
                     # that re-emits the SAME blended_image already yielded by the
                     # preprocess step. Only count maps on the 3-tuple preprocess yields,
                     # otherwise `processed` would contain the same control map twice.
@@ -321,11 +348,28 @@ class APIControl:
                     output_info += item
                 else:
                     pass
+            error = shared.state.error # read under the lock: the next job's begin clears it
             shared.state.end(jobid, api=False)
+            from modules.ui_control import return_stats
+            stats = return_stats(started)
 
         # return
+        if error and len(output_images) == 0:
+            raise HTTPException(status_code=500, detail=error)
         b64images = list(map(helpers.encode_pil_to_base64, output_images)) if send_images else []
         b64processed = list(map(helpers.encode_pil_to_base64, output_processed)) if send_images else []
+        saved_images = list(dict.fromkeys(
+            path for image in output_images
+            if isinstance((path := getattr(image, 'already_saved_as', None)), str)
+        ))
         self.sanitize_b64(req)
         req.units = requested
-        return ResControl(images=b64images, processed=b64processed, params=vars(req), info=output_info)
+        return ResControl(
+            images=b64images,
+            processed=b64processed,
+            saved_images=saved_images,
+            params=vars(req),
+            info=output_info,
+            stats=stats,
+            error=error or None,
+        )

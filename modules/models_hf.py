@@ -1,13 +1,13 @@
 import os
 import time
 import gradio as gr
+from modules import sd_hijack_hfhub
 from modules.logger import log
 from modules.shared import opts
 
 
 # initialize huggingface environment
 def hf_init():
-    os.environ.setdefault('HF_HUB_DISABLE_EXPERIMENTAL_WARNING', '1')
     os.environ.setdefault('HF_HUB_DISABLE_EXPERIMENTAL_WARNING', '1')
     os.environ.setdefault('HF_HUB_DISABLE_IMPLICIT_TOKEN', '1')
     os.environ.setdefault('HF_HUB_DISABLE_SYMLINKS_WARNING', '1')
@@ -38,6 +38,10 @@ def hf_init():
         obfuscated_token = 'hf_...' + opts.huggingface_token[-4:]
     log.info(f'Huggingface: transfer={opts.hf_transfer_mode} parallel={opts.sd_parallel_load} direct={opts.diffusers_to_gpu} token="{obfuscated_token}" cache="{opts.hfcache_dir}"')
 
+    # the disable flag above drops the token from token=None requests, which is what diffusers and
+    # transformers send; the hijack re-adds it explicitly and has to precede the first download
+    sd_hijack_hfhub.init_hijack()
+
 
 def hf_check_cache():
     t0 = time.time()
@@ -67,10 +71,10 @@ def hf_search(keyword):
     import huggingface_hub as hf
     t0 = time.time()
     hf_api = hf.HfApi()
-    models = hf_api.list_models(model_name=keyword, full=True, filter="diffusers", limit=50, sort="downloads")
+    models = hf_api.list_models(search=keyword, full=True, filter="diffusers", limit=50, sort="downloads")
     data = []
     for model in models:
-        tags = [t for t in model.tags if not t.startswith('diffusers') and not t.startswith('license') and not t.startswith('arxiv') and len(t) > 2]
+        tags = [t for t in (model.tags or []) if not t.startswith('diffusers') and not t.startswith('license') and not t.startswith('arxiv') and len(t) > 2]
         data.append([model.id, model.pipeline_tag, tags, model.downloads, model.lastModified, f'https://huggingface.co/{model.id}'])
     log.debug(f'Huggingface: search="{keyword}" results={len(data)} time={time.time()-t0:.2f}')
     return data

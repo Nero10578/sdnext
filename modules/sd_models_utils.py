@@ -16,7 +16,7 @@ debug = log.trace if os.environ.get('SD_LOAD_DEBUG', None) is not None else lamb
 
 
 class StateDictCache:
-    _enabled: bool = True
+    _enabled: bool = False # on only inside native_adapter.try_load_chain; single-file converters pop from the dict they read
     _cache: dict[str, dict] = {}
 
     def get(self, key: str):
@@ -72,7 +72,7 @@ def path_to_repo(checkpoint_info: CheckpointInfo | str):
     for opt in [shared.opts.ckpt_dir, shared.opts.diffusers_dir, shared.opts.hfcache_dir]:
         remove_prefix.append(opt.replace('\\', '/'))
         try:
-            relative = os.path.relpath(opt, start=shared.opts.models_dir).replace('\\', '/')
+            relative = os.path.relpath(opt, start=shared.models_path).replace('\\', '/')
             if not relative.startswith('.'):
                 remove_prefix.append(relative)
         except Exception:

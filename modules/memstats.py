@@ -97,22 +97,53 @@ def gpu_stats():
         free, total = torch.cuda.mem_get_info()
         gpu['used'] = gb(total - free)
         gpu['total'] = gb(total)
+        gpu['available'] = gb(free)
         stats = dict(torch.cuda.memory_stats())
         if stats.get('num_ooms', 0) > 0:
             shared.state.oom = True
         gpu['active'] = gb(stats.get('active_bytes.all.current', 0))
-        gpu['peak'] = gb(stats.get('active_bytes.all.peak', 0))
+        gpu['peak'] = gb(stats.get('reserved_bytes.all.peak', 0))
         gpu['retries'] = stats.get('num_alloc_retries', 0)
         gpu['oom'] = stats.get('num_ooms', 0)
     except Exception as e:
         gpu['total'] = 0
         gpu['used'] = 0
+        gpu['available'] = 0
         gpu['error'] = str(e)
         if not fail_once:
             # log.warning(f'GPU stats: {e}')
             # errors.display(e, 'GPU stats')
             fail_once = True
     return gpu
+
+
+def model_stats(as_gb: bool = False):
+    """Loaded-model bytes per component and device, so resident weights can be told from offloaded ones."""
+    try:
+        from modules.modeldata import model_data
+        pipe = model_data.sd_model # raw slot: the shared.sd_model property can trigger a model load
+        if pipe is None:
+            return {}
+        components = getattr(pipe, 'components', None) or ({ 'model': pipe } if isinstance(pipe, torch.nn.Module) else {})
+        placement = {}
+        seen = set()
+        for name, component in components.items():
+            if not isinstance(component, torch.nn.Module):
+                continue
+            devmap = {}
+            for tensors in (component.parameters(), component.buffers()):
+                for t in tensors:
+                    ptr = 0 if t.is_meta else t.untyped_storage().data_ptr()
+                    if ptr:
+                        if ptr in seen: # tied weights and offload rewraps share one storage across tensors
+                            continue
+                        seen.add(ptr)
+                    devmap[t.device.type] = devmap.get(t.device.type, 0) + t.numel() * t.element_size()
+            if devmap:
+                placement[name] = { d: gb(v) for d, v in devmap.items() } if as_gb else devmap
+        return placement
+    except Exception as err: # walk can race a reload or an offload rewrap; every caller is a diagnostic that must not take its caller down
+        return { 'error': f'{err}' }
 
 
 def memory_stats():
@@ -127,6 +158,8 @@ def memory_stats():
 
 
 def reset_stats():
+    # fn = f'{sys._getframe(3).f_code.co_name}:{sys._getframe(2).f_code.co_name}:{sys._getframe(1).f_code.co_name}' # pylint: disable=protected-access
+    # log.trace(f'Memory: reset {fn}')
     try:
         torch.cuda.reset_memory_stats()
     except Exception:

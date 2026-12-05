@@ -1,4 +1,5 @@
 import inspect
+from collections.abc import Callable
 import diffusers
 import transformers
 import safetensors.torch
@@ -48,7 +49,7 @@ def get_safetensor_keys(filename):
     return keys
 
 
-def get_modules(model: callable):
+def get_modules(model: Callable):
     signature = inspect.signature(model.__init__, follow_wrapped=True)
     params = {param.name: param.annotation for param in signature.parameters.values() if param.annotation != inspect._empty and hasattr(param.annotation, 'from_pretrained')} # pylint: disable=protected-access
     for name, cls in params.items():
@@ -77,6 +78,8 @@ def load_modules(repo_id: str, params: dict):
             kwargs = model_quant.create_config(kwargs)
         if subfolder is None:
             continue
+        if shared.opts.offline_mode:
+            kwargs['local_files_only'] = True
         log.debug(f'Load: module={name} class={cls.__name__} repo={repo_id} location={subfolder}')
         modules[name] = cls.from_pretrained(repo_id, subfolder=subfolder, cache_dir=cache_dir, torch_dtype=devices.dtype, **kwargs)
     return modules

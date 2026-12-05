@@ -9,7 +9,7 @@ import torch
 import transformers
 import transformers.dynamic_module_utils
 from PIL import Image
-from modules import shared, devices, errors, model_quant, sd_models, sd_models_compile
+from modules import shared, devices, errors, model_quant, sd_models, sd_models_compile, sd_hijack_te
 from modules.sd_offload_aux import register_aux, deregister_aux, move_aux_to_gpu, offload_aux
 from modules.logger import log, console
 from modules.caption import vqa_detection, helpers, toriigate
@@ -142,6 +142,12 @@ def is_thinking_model(model_name: str) -> bool:
         'qwen 3.5',  # Qwen3.5 native thinking (display names)
     ]
     return any(indicator in model_lower for indicator in thinking_indicators)
+
+
+def uses_qwen_handler(repo: str) -> bool:
+    """Check if the repo is dispatched to the Qwen VL handler."""
+    repo_lower = repo.lower()
+    return 'qwen' in repo_lower or 'torii' in repo_lower or 'mimo' in repo_lower
 
 
 def check_linear_attention(model):
@@ -424,7 +430,7 @@ class VQA:
             repo_lower = repo.lower()
             if 'mistral' in repo_lower:
                 self._load_mistral(repo)
-            elif 'qwen' in repo_lower or 'torii' in repo_lower or 'mimo' in repo_lower:
+            elif uses_qwen_handler(repo):
                 self._load_qwen(repo)
             elif 'gemma' in repo_lower and 'pali' not in repo_lower:
                 self._load_gemma(repo)
@@ -484,7 +490,12 @@ class VQA:
             log.debug(f'LLM load: vlm="{repo}"')
             self._unload_current()
             quant_args = model_quant.create_config(module='LLM')
-            self.processor = transformers.AutoTokenizer.from_pretrained(repo, trust_remote_code=True, cache_dir=shared.opts.hfcache_dir)
+            self.processor = transformers.AutoTokenizer.from_pretrained(
+                repo,
+                trust_remote_code=True,
+                cache_dir=shared.opts.hfcache_dir,
+                local_files_only=shared.opts.offline_mode,
+            )
             self.model = transformers.AutoModelForCausalLM.from_pretrained(
                 repo,
                 torch_dtype=devices.dtype,
@@ -492,6 +503,7 @@ class VQA:
                 use_safetensors=True,
                 low_cpu_mem_usage=True,
                 cache_dir=shared.opts.hfcache_dir,
+                local_files_only=shared.opts.offline_mode,
                 **quant_args,
             )
             self.model.eval()
@@ -519,7 +531,7 @@ class VQA:
         attention_mask = torch.ones_like(input_ids, device=devices.device)
         px = self.model.get_vision_tower().image_processor(images=image, return_tensors="pt")
         px = px["pixel_values"].to(self.model.device, dtype=self.model.dtype)
-        with devices.inference_context():
+        with devices.llm_context():
             outputs = self.model.generate(
                 inputs=input_ids,
                 attention_mask=attention_mask,
@@ -556,7 +568,7 @@ class VQA:
             else:
                 # Fine-tunes (e.g. ToriiGate) may not have "Qwen" in the repo name.
                 # Detect the correct class from the config's model_type.
-                config = transformers.AutoConfig.from_pretrained(repo, cache_dir=shared.opts.hfcache_dir)
+                config = transformers.AutoConfig.from_pretrained(repo, cache_dir=shared.opts.hfcache_dir, local_files_only=shared.opts.offline_mode)
                 model_type = getattr(config, 'model_type', '')
                 cls_attr = self._QWEN_VL_MODEL_TYPE_MAP.get(model_type)
                 cls_name = getattr(transformers, cls_attr) if cls_attr else transformers.AutoModelForCausalLM
@@ -567,10 +579,16 @@ class VQA:
                 use_safetensors=True,
                 low_cpu_mem_usage=True,
                 cache_dir=shared.opts.hfcache_dir,
+                local_files_only=shared.opts.offline_mode,
                 **quant_args,
             )
             self.model.eval()
-            self.processor = transformers.AutoProcessor.from_pretrained(repo, max_pixels=1024*1024, cache_dir=shared.opts.hfcache_dir)
+            self.processor = transformers.AutoProcessor.from_pretrained(
+                repo,
+                max_pixels=1024*1024,
+                cache_dir=shared.opts.hfcache_dir,
+                local_files_only=shared.opts.offline_mode
+            )
             if 'LLM' in shared.opts.cuda_compile:
                 self.model = sd_models_compile.compile_torch(self.model, apply_to_components=False, op="VQA")
             register_aux('vqa', self.model)
@@ -673,7 +691,7 @@ class VQA:
         defaults = {k: v for k, v in helpers.get_default_args(self.model).items() if k not in gen_kwargs}
         log.debug(f'LLM: defaults={defaults}')
 
-        with devices.inference_context():
+        with devices.llm_context():
             output_ids = self.model.generate(
                 **inputs,
                 **gen_kwargs,
@@ -717,12 +735,17 @@ class VQA:
                 use_safetensors=True,
                 low_cpu_mem_usage=True,
                 cache_dir=shared.opts.hfcache_dir,
+                local_files_only=shared.opts.offline_mode,
                 **quant_args,
             )
             self.model.eval()
             if 'LLM' in shared.opts.cuda_compile:
                 self.model = sd_models_compile.compile_torch(self.model, apply_to_components=False, op="VQA")
-            self.processor = transformers.AutoProcessor.from_pretrained(repo, max_pixels=1024*1024, cache_dir=shared.opts.hfcache_dir)
+            self.processor = transformers.AutoProcessor.from_pretrained(
+                repo, max_pixels=1024*1024,
+                cache_dir=shared.opts.hfcache_dir,
+                local_files_only=shared.opts.offline_mode
+            )
             register_aux('vqa', self.model)
             set_attention(self.model)
             self.loaded = repo
@@ -812,7 +835,7 @@ class VQA:
         defaults = {k: v for k, v in helpers.get_default_args(self.model).items() if k not in gen_kwargs}
         log.debug(f'LLM: defaults={defaults}')
 
-        with devices.inference_context():
+        with devices.llm_context():
             generation = self.model.generate(
                 **inputs,
                 **gen_kwargs,
@@ -838,12 +861,17 @@ class VQA:
                 use_safetensors=True,
                 low_cpu_mem_usage=True,
                 cache_dir=shared.opts.hfcache_dir,
+                local_files_only=shared.opts.offline_mode,
                 **quant_args,
             )
             self.model.eval()
             if 'LLM' in shared.opts.cuda_compile:
                 self.model = sd_models_compile.compile_torch(self.model, apply_to_components=False, op="VQA")
-            self.processor = transformers.AutoProcessor.from_pretrained(repo, cache_dir=shared.opts.hfcache_dir)
+            self.processor = transformers.AutoProcessor.from_pretrained(
+                repo,
+                cache_dir=shared.opts.hfcache_dir,
+                local_files_only=shared.opts.offline_mode
+            )
             register_aux('vqa', self.model)
             set_attention(self.model)
             set_attention(self.model)
@@ -899,7 +927,7 @@ class VQA:
         defaults = {k: v for k, v in helpers.get_default_args(self.model).items() if k not in gen_kwargs}
         log.debug(f'LLM: defaults={defaults}')
 
-        with devices.inference_context():
+        with devices.llm_context():
             generation = self.model.generate(**inputs, **gen_kwargs)
         generation = generation[0][input_len:]
         response = self.processor.decode(generation, skip_special_tokens=True)
@@ -912,13 +940,14 @@ class VQA:
         if self.model is None or self.loaded != repo:
             log.debug(f'LLM load: vlm="{repo}"')
             self._unload_current()
-            self.processor = transformers.PaliGemmaProcessor.from_pretrained(repo, cache_dir=shared.opts.hfcache_dir)
+            self.processor = transformers.PaliGemmaProcessor.from_pretrained(repo, cache_dir=shared.opts.hfcache_dir, local_files_only=shared.opts.offline_mode)
             self.model = transformers.PaliGemmaForConditionalGeneration.from_pretrained(
                 repo,
                 cache_dir=shared.opts.hfcache_dir,
                 torch_dtype=devices.dtype,
                 use_safetensors=True,
                 low_cpu_mem_usage=True,
+                local_files_only=shared.opts.offline_mode,
             )
             self.model.eval()
             register_aux('vqa', self.model)
@@ -932,7 +961,7 @@ class VQA:
         question = question.replace('<', '').replace('>', '').replace('_', ' ')
         model_inputs = self.processor(text=question, images=image, return_tensors="pt").to(devices.device, devices.dtype)
         input_len = model_inputs["input_ids"].shape[-1]
-        with devices.inference_context():
+        with devices.llm_context():
             generation = self.model.generate(
                 **model_inputs,
                 **get_kwargs(self.model),
@@ -960,6 +989,7 @@ class VQA:
                     use_safetensors=True,
                     low_cpu_mem_usage=True,
                     cache_dir=shared.opts.hfcache_dir,
+                    local_files_only=shared.opts.offline_mode,
                 )
             finally:
                 transformers.AutoConfig.register = _orig
@@ -989,7 +1019,7 @@ class VQA:
         if pixel_values is not None:
             pixel_values = pixel_values.to(dtype=visual_tokenizer.dtype, device=visual_tokenizer.device)
         pixel_values = [pixel_values]
-        with devices.inference_context():
+        with devices.llm_context():
             output_ids = self.model.generate(
                 input_ids,
                 pixel_values=pixel_values,
@@ -1014,10 +1044,16 @@ class VQA:
                 torch_dtype=devices.dtype,
                 use_safetensors=True,
                 low_cpu_mem_usage=True,
+                local_files_only=shared.opts.offline_mode,
                 **quant_args,
             )
             self.model.eval()
-            self.processor = transformers.AutoProcessor.from_pretrained(repo, max_pixels=1024*1024, cache_dir=shared.opts.hfcache_dir)
+            self.processor = transformers.AutoProcessor.from_pretrained(
+                repo,
+                max_pixels=1024*1024,
+                cache_dir=shared.opts.hfcache_dir,
+                local_files_only=shared.opts.offline_mode
+            )
             if 'LLM' in shared.opts.cuda_compile:
                 self.model = sd_models_compile.compile_torch(self.model, apply_to_components=False, op="VQA")
             register_aux('vqa', self.model)
@@ -1091,7 +1127,7 @@ class VQA:
         defaults = {k: v for k, v in helpers.get_default_args(self.model).items() if k not in gen_kwargs}
         log.debug(f'LLM: defaults={defaults}')
 
-        with devices.inference_context():
+        with devices.llm_context():
             output_ids = self.model.generate(
                 **inputs,
                 **gen_kwargs,
@@ -1116,9 +1152,14 @@ class VQA:
                 use_safetensors=True,
                 low_cpu_mem_usage=True,
                 cache_dir=shared.opts.hfcache_dir,
+                local_files_only=shared.opts.offline_mode,
             )
             self.model.eval()
-            self.processor = transformers.GitProcessor.from_pretrained(repo, cache_dir=shared.opts.hfcache_dir)
+            self.processor = transformers.GitProcessor.from_pretrained(
+                repo,
+                cache_dir=shared.opts.hfcache_dir,
+                local_files_only=shared.opts.offline_mode
+            )
             register_aux('vqa', self.model)
             set_attention(self.model)
             self.loaded = repo
@@ -1135,7 +1176,7 @@ class VQA:
             input_ids = [self.processor.tokenizer.cls_token_id] + input_ids
             input_ids = torch.tensor(input_ids).unsqueeze(0)
             git_dict['input_ids'] = input_ids.to(devices.device)
-        with devices.inference_context():
+        with devices.llm_context():
             generated_ids = self.model.generate(**git_dict)
         response = self.processor.batch_decode(generated_ids, skip_special_tokens=True)[0]
         return response
@@ -1151,9 +1192,14 @@ class VQA:
                 use_safetensors=True,
                 low_cpu_mem_usage=True,
                 cache_dir=shared.opts.hfcache_dir,
+                local_files_only=shared.opts.offline_mode,
             )
             self.model.eval()
-            self.processor = transformers.BlipProcessor.from_pretrained(repo, cache_dir=shared.opts.hfcache_dir)
+            self.processor = transformers.BlipProcessor.from_pretrained(
+                repo,
+                cache_dir=shared.opts.hfcache_dir,
+                local_files_only=shared.opts.offline_mode
+            )
             register_aux('vqa', self.model)
             set_attention(self.model)
             self.loaded = repo
@@ -1164,7 +1210,7 @@ class VQA:
         move_aux_to_gpu('vqa')
         inputs = self.processor(image, question, return_tensors="pt")
         inputs = inputs.to(devices.device, devices.dtype)
-        with devices.inference_context():
+        with devices.llm_context():
             outputs = self.model.generate(**inputs)
         response = self.processor.decode(outputs[0], skip_special_tokens=True)
         return response
@@ -1180,9 +1226,14 @@ class VQA:
                 use_safetensors=True,
                 low_cpu_mem_usage=True,
                 cache_dir=shared.opts.hfcache_dir,
+                local_files_only=shared.opts.offline_mode,
             )
             self.model.eval()
-            self.processor = transformers.ViltProcessor.from_pretrained(repo, cache_dir=shared.opts.hfcache_dir)
+            self.processor = transformers.ViltProcessor.from_pretrained(
+                repo,
+                cache_dir=shared.opts.hfcache_dir,
+                local_files_only=shared.opts.offline_mode
+            )
             register_aux('vqa', self.model)
             set_attention(self.model)
             self.loaded = repo
@@ -1193,7 +1244,7 @@ class VQA:
         move_aux_to_gpu('vqa')
         inputs = self.processor(image, question, return_tensors="pt")
         inputs = inputs.to(devices.device)
-        with devices.inference_context():
+        with devices.llm_context():
             outputs = self.model(**inputs)
         logits = outputs.logits
         idx = logits.argmax(-1).item()
@@ -1211,9 +1262,14 @@ class VQA:
                 use_safetensors=True,
                 low_cpu_mem_usage=True,
                 cache_dir=shared.opts.hfcache_dir,
+                local_files_only=shared.opts.offline_mode,
             )
             self.model.eval()
-            self.processor = transformers.Pix2StructProcessor.from_pretrained(repo, cache_dir=shared.opts.hfcache_dir)
+            self.processor = transformers.Pix2StructProcessor.from_pretrained(
+                repo,
+                cache_dir=shared.opts.hfcache_dir,
+                local_files_only=shared.opts.offline_mode
+            )
             register_aux('vqa', self.model)
             set_attention(self.model)
             self.loaded = repo
@@ -1227,7 +1283,7 @@ class VQA:
         else:
             inputs = self.processor(images=image, return_tensors="pt")
         inputs = {k: v.to(devices.device, devices.dtype) if v.is_floating_point() else v.to(devices.device) for k, v in inputs.items()}
-        with devices.inference_context():
+        with devices.llm_context():
             outputs = self.model.generate(**inputs)
         response = self.processor.decode(outputs[0], skip_special_tokens=True)
         return response
@@ -1245,8 +1301,13 @@ class VQA:
                 use_safetensors=True,
                 low_cpu_mem_usage=True,
                 cache_dir=shared.opts.hfcache_dir,
+                local_files_only=shared.opts.offline_mode,
             )
-            self.processor = transformers.AutoTokenizer.from_pretrained(repo, cache_dir=shared.opts.hfcache_dir)
+            self.processor = transformers.AutoTokenizer.from_pretrained(
+                repo,
+                cache_dir=shared.opts.hfcache_dir,
+                local_files_only=shared.opts.offline_mode
+            )
             self.loaded = repo
             self.model.eval()  # required: trust_remote_code model
             register_aux('vqa', self.model)
@@ -1258,7 +1319,7 @@ class VQA:
         self._load_moondream(repo)
         move_aux_to_gpu('vqa')
         question = question.replace('<', '').replace('>', '').replace('_', ' ')
-        with devices.inference_context():
+        with devices.llm_context():
             if question == 'CAPTION':
                 response = self.model.caption(image, length="short")['caption']
             elif question == 'DETAILED CAPTION':
@@ -1347,10 +1408,18 @@ class VQA:
                 use_safetensors=True,
                 low_cpu_mem_usage=True,
                 cache_dir=shared.opts.hfcache_dir,
+                local_files_only=shared.opts.offline_mode,
                 **quant_args,
             )
             self.model.eval()
-            self.processor = transformers.AutoProcessor.from_pretrained(repo_name, max_pixels=1024*1024, trust_remote_code=True, revision=effective_revision, cache_dir=shared.opts.hfcache_dir)
+            self.processor = transformers.AutoProcessor.from_pretrained(
+                repo_name,
+                max_pixels=1024*1024,
+                trust_remote_code=True,
+                revision=effective_revision,
+                cache_dir=shared.opts.hfcache_dir,
+                local_files_only=shared.opts.offline_mode
+            )
             transformers.dynamic_module_utils.get_imports = _get_imports
             register_aux('vqa', self.model)
             set_attention(self.model)
@@ -1379,7 +1448,7 @@ class VQA:
             gen_kwargs['decoder_start_token_id'] = bos_token_id
             debug(f'LLM: handler=florence setting decoder_start_token_id={bos_token_id}')
         debug(f'LLM: handler=florence generation_kwargs={gen_kwargs}')
-        with devices.inference_context(), devices.bypass_sdpa_hijacks():
+        with devices.llm_context():
             generated_ids = self.model.generate(
                 input_ids=input_ids,
                 pixel_values=pixel_values,
@@ -1404,13 +1473,15 @@ class VQA:
                 use_flash_attn=False,
                 use_safetensors=True,
                 trust_remote_code=True,
-                cache_dir=shared.opts.hfcache_dir)
+                cache_dir=shared.opts.hfcache_dir,
+                local_files_only=shared.opts.offline_mode)
             self.model = self.model.eval()  # required: trust_remote_code model
             self.processor = transformers.AutoTokenizer.from_pretrained(
                 repo,
                 trust_remote_code=True,
                 use_fast=False,
                 cache_dir=shared.opts.hfcache_dir,
+                local_files_only=shared.opts.offline_mode,
             )
             register_aux('vqa', self.model)
             set_attention(self.model)
@@ -1431,11 +1502,12 @@ class VQA:
             'mask_prompts': None,
             'tokenizer': self.processor,
         }
-        with devices.inference_context():
+        with devices.llm_context():
             return_dict = self.model.predict_forward(**input_dict)
         response = return_dict["prediction"]  # the text format answer
         return response
 
+    @sd_hijack_te.with_compile_stance('LLM')
     def caption(
         self,
         question: str = "",
@@ -1477,11 +1549,8 @@ class VQA:
             image = image[0] if len(image) > 0 else None
         if isinstance(image, dict) and 'name' in image:
             image = Image.open(image['name'])
-        if isinstance(image, Image.Image):
-            if image.width > 768 or image.height > 768:
-                image.thumbnail((768, 768), Image.Resampling.LANCZOS)
-            if image.mode != 'RGB':
-                image = image.convert('RGB')
+        if isinstance(image, Image.Image) and image.mode != 'RGB':
+            image = image.convert('RGB')
         if image is None:
             log.error(f'LLM: model="{model_name}" error="No input image provided"')
             self._generation_overrides = None
@@ -1514,12 +1583,16 @@ class VQA:
         if model_name is None:
             log.error(f'LLM: type=vlm model="{model_name}" no model selected')
             shared.state.end(jobid)
-            return ''
+            return 'Error: No model selected.'
         vqa_model = get_vlm_repo(model_name)
         if vqa_model == model_name and model_name not in vlm_models.values():
             log.error(f'LLM: type=vlm model="{model_name}" unknown')
             shared.state.end(jobid)
-            return ''
+            return f'Error: Unknown model "{model_name}".'
+        if isinstance(image, str):
+            image = Image.open(image)
+        if isinstance(image, Image.Image) and not uses_qwen_handler(vqa_model) and (image.width > 768 or image.height > 768):  # Qwen processors resize to their own max_pixels budget
+            image.thumbnail((768, 768), Image.Resampling.LANCZOS)
         if self.model is None or self.loaded != vqa_model:
             from modules import modelloader
             modelloader.hf_login()
@@ -1560,7 +1633,7 @@ class VQA:
             elif 'mistral' in vqa_model.lower():
                 handler = 'mistral'
                 answer = self._mistral(question, image, vqa_model, system_prompt, model_name, prefill, thinking_mode)
-            elif 'qwen' in vqa_model.lower() or 'torii' in vqa_model.lower() or 'mimo' in vqa_model.lower():
+            elif uses_qwen_handler(vqa_model):
                 handler = 'qwen'
                 answer = self._qwen(question, image, vqa_model, system_prompt, model_name, prefill, thinking_mode)
             elif 'smol' in vqa_model.lower():
@@ -1597,12 +1670,19 @@ class VQA:
                 handler = 'gemini'
                 gen_kwargs = get_kwargs(self.model)
                 from modules.caption import gemini
-                answer = gemini.predict(question, image, vqa_model, system_prompt, model_name, prefill, thinking_mode, gen_kwargs)
+                answer = gemini.predict(question, image, vqa_model, system_prompt, prefill, thinking_mode, gen_kwargs)
+            elif 'grok' in vqa_model.lower():
+                handler = 'grok'
+                gen_kwargs = get_kwargs(self.model)
+                from modules.caption import grok
+                answer = grok.predict(question, image, vqa_model, system_prompt, prefill, thinking_mode, gen_kwargs)
             else:
-                answer = 'unknown model'
+                raise ValueError(f'no handler for model repo "{vqa_model}"')
         except Exception as e:
             errors.display(e, 'VQA')
-            answer = 'error'
+            self._generation_overrides = None
+            shared.state.end(jobid)
+            return f'Error: {type(e).__name__}: {e}'
         finally:
             sd_models.set_huggingface_options(quiet=True)
             if self.model is not None:
@@ -1712,6 +1792,9 @@ class VQA:
                             annotated_path = os.path.splitext(file)[0] + "_annotated.png"
                             self.last_annotated_image.save(annotated_path)
                         prompts.append(result)
+                        if result.startswith('Error:'):
+                            log.error(f'LLM batch: file="{file}" {result}')
+                            continue
                         if save_txt:
                             writer_txt.add(file, result)
                         if save_json:

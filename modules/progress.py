@@ -2,6 +2,7 @@ import base64
 import os
 import io
 import time
+from threading import Lock
 from pydantic import BaseModel, Field # pylint: disable=no-name-in-module
 import modules.shared as shared
 from modules.logger import log
@@ -12,14 +13,35 @@ pending_tasks = {}
 finished_tasks = []
 recorded_results = []
 recorded_results_limit = 2
-debug = os.environ.get('SD_PREVIEW_DEBUG', None) is not None
+_active_chat_operations = 0
+_chat_operations_lock = Lock()
+debug = os.environ.get('SD_VAE_DEBUG', None) is not None
 debug_log = log.trace if debug else lambda *args, **kwargs: None
+
+
+def start_chat_operation():
+    global _active_chat_operations # pylint: disable=global-statement
+    with _chat_operations_lock:
+        _active_chat_operations += 1
+
+
+def finish_chat_operation():
+    global _active_chat_operations # pylint: disable=global-statement
+    with _chat_operations_lock:
+        _active_chat_operations = max(0, _active_chat_operations - 1)
+
+
+def is_chat_operation_active():
+    with _chat_operations_lock:
+        return _active_chat_operations > 0
 
 
 def start_task(id_task):
     global current_task # pylint: disable=global-statement
-    current_task = id_task
-    pending_tasks.pop(id_task, None)
+    if current_task != id_task:
+        log.debug(f'State: start id={id_task} pending={len(pending_tasks)} finished={len(finished_tasks)}')
+        current_task = id_task
+        pending_tasks.pop(id_task, None)
 
 
 def record_results(id_task, res):
@@ -31,14 +53,26 @@ def record_results(id_task, res):
 def finish_task(id_task):
     global current_task # pylint: disable=global-statement
     if current_task == id_task:
+        log.debug(f'State: end id={id_task}')
         current_task = None
-    finished_tasks.append(id_task)
-    if len(finished_tasks) > 16:
+    if id_task not in finished_tasks:
+        finished_tasks.append(id_task)
+    if len(finished_tasks) > 1024*1024:
         finished_tasks.pop(0)
 
 
 def add_task_to_queue(id_job):
     pending_tasks[id_job] = time.time()
+
+
+def get_tasks():
+    return {
+        "current": current_task,
+        "pending": list(pending_tasks.keys()),
+        "finished": finished_tasks,
+        "results": recorded_results,
+    }
+
 
 
 class ProgressRequest(BaseModel):
@@ -48,6 +82,8 @@ class ProgressRequest(BaseModel):
 
 class InternalProgressResponse(BaseModel):
     job: str = Field(default=None, title="Job name", description="Internal job name")
+    job_timestamp: str|None = Field(default=None, title="Job timestamp", description="Timestamp of the job start")
+    job_time: float|None = Field(default=None, title="Job start time", description="Time of the job start")
     textinfo: str|None = Field(default=None, title="Info text", description="Info text used by WebUI.")
     # status fields
     active: bool = Field(title="Whether the task is being worked on right now")
@@ -69,7 +105,9 @@ class InternalProgressResponse(BaseModel):
 
 
 def api_progress(req: ProgressRequest):
-    active = (req.id_task == current_task) or (req.id_task == 'undefined' and len(shared.state.job) > 0)
+    active = (req.id_task == current_task) or (
+        req.id_task == 'undefined' and (len(shared.state.job) > 0 or is_chat_operation_active())
+    )
     queued = req.id_task in pending_tasks
     completed = req.id_task in finished_tasks
     paused = shared.state.paused
@@ -99,10 +137,12 @@ def api_progress(req: ProgressRequest):
         if have_image and shared.state.current_image is not None:
             try:
                 buffered = io.BytesIO()
-                shared.state.current_image.save(buffered, format='jpeg', quality=60)
+                rgb = shared.state.current_image.convert('RGB')
+                rgb.save(buffered, format='jpeg', quality=60)
                 b64 = base64.b64encode(buffered.getvalue())
                 live_preview = f'data:image/jpeg;base64,{b64.decode("ascii")}'
-            except Exception:
+            except Exception as e:
+                log.error(f'Preview: image={shared.state.current_image} {str(e)}')
                 live_preview = None
         else:
             live_preview = None
@@ -122,7 +162,8 @@ def api_progress(req: ProgressRequest):
         steps=steps,
         batch_no=batch_no,
         batch_count=batch_count,
-        job_timestamp=shared.state.time_start,
+        job_timestamp=shared.state.job_timestamp,
+        job_time=shared.state.time_start,
         eta=eta,
         live_preview=live_preview,
         id_live_preview=id_live_preview,

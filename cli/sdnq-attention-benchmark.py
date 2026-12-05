@@ -2,7 +2,7 @@
 """
 Benchmark and validate SDNQ attention and weight dequantization on the local GPU.
 
-The attention section runs the kernel from modules/sdnq/kernels/triton_atten.py directly and
+The attention section runs the kernel from sdnq/kernels/triton_atten.py directly and
 compares speed and numerical error against torch scaled_dot_product_attention and
 sageattention when installed. Verifies mask, causal, GQA, cross-attention and padding code
 paths, probes float8 hardware support and the torch.compile input prep, and prints
@@ -47,11 +47,13 @@ import json
 import math
 import time
 import signal
+import inspect
 import logging
 import argparse
 import tempfile
+import statistics
+import importlib
 import importlib.metadata
-import importlib.import_module
 from contextlib import contextmanager
 
 import torch
@@ -94,25 +96,75 @@ def save_transcript(path):
             file_console.print(renderable)
     console.print(f"results saved to {path}")
 
+def key_padding_mask(cfg, device, keep=0.75):
+    # boolean key-padding mask over the kv axis, first keep fraction of keys valid
+    kv_tokens = cfg.get("kv_tokens", cfg["tokens"])
+    attn_mask = torch.zeros(cfg["batch"], 1, 1, kv_tokens, device=device, dtype=torch.bool)
+    attn_mask[..., :int(kv_tokens * keep)] = True
+    return attn_mask
+
+
+def krea2_segment_mask(cfg, device):
+    # the transformer's segment_mask: text is padded to a fixed 512 tokens ahead of the
+    # image tokens and the padded tail is masked for queries and keys both, so padding
+    # query rows are fully masked and yield nan under sdpa (the model nan_to_num's them)
+    valid = torch.ones(cfg["batch"], cfg["tokens"], device=device, dtype=torch.bool)
+    valid[:, 128:512] = False
+    return valid.unsqueeze(1).unsqueeze(2) * valid.unsqueeze(1).unsqueeze(3)
+
+
+def build_preset_mask(cfg, device):
+    # dense masks come from the preset's mask_fn; the element guard keeps h3-scale presets
+    # from materializing multi-gigabyte masks, those shapes belong to block-granular masks
+    mask_fn = cfg.get("mask_fn")
+    if mask_fn is None:
+        return None
+    attn_mask = mask_fn(cfg, device)
+    if attn_mask is not None and attn_mask.numel() > 2**31:
+        raise ValueError(f"preset dense mask holds {attn_mask.numel():,} elements; this shape needs a block-granular mask, not a token mask")
+    return attn_mask
+
+
 shape_presets = {
     # geometry from the model transformer and text-encoder configs;
-    # optional keys: kv_tokens (cross-attention), kv_heads (gqa), causal
+    # optional keys: kv_tokens (cross-attention), kv_heads (gqa), causal,
+    # mask_fn (token-granular attn_mask builder), mask_nan_guard (fully-masked query
+    # rows nan under stock sdpa), iters/warmup (per-preset run overrides for very large
+    # shapes), ref_head_chunk (head-sliced fp32 reference to bound peak memory),
+    # sparse (token layout driving the sparse selector rows)
     "sd15": dict(batch=2, heads=8, tokens=4096, head_dim=40, desc="SD 1.5 unet self-attention at 512px, batched cfg, head dim padded 40 to 64"),
     "sdxl": dict(batch=2, heads=10, tokens=4096, head_dim=64, desc="SDXL unet self-attention at 1024px, batched cfg"),
     "sdxl-cross": dict(batch=2, heads=10, tokens=4096, kv_tokens=77, head_dim=64, desc="SDXL unet cross-attention at 1024px, 77 text tokens"),
     "qwen3-te": dict(batch=2, heads=16, kv_heads=8, tokens=512, head_dim=128, causal=True, desc="Qwen3 text encoder (Anima), causal gqa 16:8 heads, 512 token prompt"),
     "anima": dict(batch=1, heads=16, tokens=4096, head_dim=128, desc="Anima 1.0 self-attention at 1024px, one cfg pass"),
     "flux2": dict(batch=1, heads=32, tokens=4608, head_dim=128, desc="FLUX.2 Klein 9B joint attention at 1024px, 4096 image plus 512 text tokens"),
-    "krea2": dict(batch=1, heads=48, tokens=4608, head_dim=128, desc="Krea 2 12B joint attention at 1024px, 4096 image plus 512 text tokens (128 real), kv expanded from gqa 48:12, segment mask"),
+    "krea2": dict(batch=1, heads=48, tokens=4608, head_dim=128, mask_fn=krea2_segment_mask, mask_nan_guard=True, desc="Krea 2 12B joint attention at 1024px, 4096 image plus 512 text tokens (128 real), kv expanded from gqa 48:12, segment mask"),
     "wan22": dict(batch=1, heads=40, tokens=32760, head_dim=128, desc="Wan 2.2 A14B self-attention, 832x480 81 frames, one cfg pass"),
     "wan22-cfg": dict(batch=2, heads=40, tokens=32760, head_dim=128, desc="Wan 2.2 A14B self-attention, 832x480 81 frames, batched cfg"),
     "ltx2": dict(batch=1, heads=32, tokens=13376, head_dim=128, desc="LTX 2.3 self-attention, 1216x704 121 frames, one cfg pass"),
-    "masked": dict(batch=1, heads=32, tokens=4608, head_dim=128, desc="FLUX.2 Klein shape with boolean key-padding mask, 25% of keys masked"),
+    "h3": dict(batch=1, heads=56, tokens=38222, head_dim=128, iters=8, warmup=3, ref_head_chunk=14,
+        sparse=dict(layout=[("text", 0, 512), ("audio", 512, 926), ("video", 926, 38222)]),
+        desc="MiniMax H3 packed self-attention, 1344x768 124 frames (5.2s): 512 text + 414 audio + 37296 video rows, guidance-free"),
+    "h3-long": dict(batch=1, heads=56, tokens=109574, head_dim=128, iters=6, warmup=2, ref_head_chunk=8, config_timeout=1200,
+        sparse=dict(layout=[("text", 0, 512), ("audio", 512, 1718), ("video", 1718, 109574)]),
+        desc="MiniMax H3 packed self-attention, 1344x768 362 frames (15.1s): 512 text + 1206 audio + 107856 video rows"),
+    "masked": dict(batch=1, heads=32, tokens=4608, head_dim=128, mask_fn=key_padding_mask, desc="FLUX.2 Klein shape with boolean key-padding mask, 25% of keys masked"),
 }
-full_run = ["sd15", "sdxl", "sdxl-cross", "qwen3-te", "anima", "flux2", "krea2", "wan22", "ltx2"]
+# sparse crossover probes at fixed h3 geometry; the smallest token count where a sparse row
+# beats dense past the verdict threshold is the measured minimum-sequence gate
+for gate_tokens in (2048, 4096, 8192, 16384, 32768, 65536):
+    shape_presets[f"gate-{gate_tokens // 1024}k"] = dict(
+        batch=1, heads=56, tokens=gate_tokens, head_dim=128,
+        sparse=dict(layout=[("text", 0, 512), ("video", 512, gate_tokens)]),
+        desc=f"sparse crossover probe at h3 geometry, {gate_tokens} tokens",
+        **(dict(iters=8, warmup=3) if gate_tokens >= 32768 else {}),
+    )
+full_run = ["sd15", "sdxl", "sdxl-cross", "qwen3-te", "anima", "flux2", "krea2", "wan22", "ltx2", "h3"]
+sparse_run = ["krea2", "h3", "h3-long"]
+gate_run = [f"gate-{tokens // 1024}k" for tokens in (2048, 4096, 8192, 16384, 32768, 65536)]
 # settings advice comes from a self-attention shape with the full config set; cross-attention
 # and text-encoder shapes measure the hijack's cost there but would mislead as global advice
-recommendation_presets = ["flux2", "krea2", "anima", "sdxl", "wan22", "ltx2", "sd15"]
+recommendation_presets = ["flux2", "krea2", "anima", "sdxl", "wan22", "ltx2", "h3", "sd15"]
 default_shapes = "sdxl,flux2"
 all_sections = ["attention", "dequant", "block"]
 
@@ -120,11 +172,16 @@ all_sections = ["attention", "dequant", "block"]
 # measures a complete configuration of weights dtype x matmul path x attention end to end
 # generic dit-block geometries from the model transformer configs: flux.1 (3072 wide,
 # 24 heads, 4x gelu ff, 4096 image plus 512 text tokens) and krea 2 (6144 wide, 48 heads
-# after gqa expansion, swiglu at 16384, same joint sequence)
+# after gqa expansion, swiglu at 16384, same joint sequence); optional keys: head_dim
+# (attention width when heads*head_dim != hidden) and mlp ("gelu" default or "swiglu")
 block_geometries = {
     "flux1": dict(hidden=3072, heads=24, mlp_dim=12288, tokens=4608),
     "krea2": dict(hidden=6144, heads=48, mlp_dim=16384, tokens=4608),
+    # minimax h3: attention wider than the residual stream (56*128 > 5376), swiglu mlp; the
+    # full 124-frame token count makes the block section long, so it runs only when selected
+    "h3": dict(hidden=5376, heads=56, head_dim=128, mlp_dim=14336, mlp="swiglu", tokens=38222, iters=6, warmup=2, config_timeout=900),
 }
+default_block_geometries = "flux1,krea2"
 block_geometry = block_geometries["flux1"] # active geometry; bench_block_section iterates
 block_attention_specs = {
     "sdpa": None, # stock torch sdpa
@@ -132,7 +189,22 @@ block_attention_specs = {
     "atten int8 smooth": dict(matmul_dtype="auto", pv_matmul_dtype="auto", smooth_k=True),
     "atten int8 hadamard": dict(matmul_dtype="auto", pv_matmul_dtype="auto", use_hadamard=True),
     "atten full": dict(matmul_dtype="auto", pv_matmul_dtype="int8", smooth_k=True, use_hadamard=True),
+    "atten pv accum": dict(matmul_dtype="auto", pv_matmul_dtype="disabled", use_fp16_accum=True), # the sage-style unsafe mode
+    "atten fp16 accum": dict(matmul_dtype="float16", pv_matmul_dtype="float16", use_fp16_accum=True), # the scaled overflow-proof mode
     "sage": "sage", # external baselines, resolved to the sage wrappers in build_bench_block
+    "sage fp16 accum": "sagefp16",
+}
+# attention-table config id measuring the same kernel as each block attention spec, for the
+# cross-instrument compute split; specs without a standalone row map to None
+block_spec_attention_ids = {
+    "sdpa": "base",
+    "atten int8": "int8",
+    "atten int8 smooth": "smooth",
+    "atten int8 hadamard": "hadamard",
+    "atten full": "full",
+    "atten pv accum": "pvaccum",
+    "atten fp16 accum": "fp16full-accum",
+    "sage": "sage",
     "sage fp16 accum": "sagefp16",
 }
 # id, weights config (None = bf16), use quantized matmul, attention spec; fp8/fp4 rows use the
@@ -148,6 +220,8 @@ block_configs = [
     ("int8-mm-smooth", dict(weights_dtype="int8"), True, "atten int8 smooth"),
     ("int8-mm-hadamard", dict(weights_dtype="int8"), True, "atten int8 hadamard"),
     ("int8-mm-atten-full", dict(weights_dtype="int8"), True, "atten full"),
+    ("int8-mm-pvaccum", dict(weights_dtype="int8"), True, "atten pv accum"),
+    ("int8-mm-fp16accum", dict(weights_dtype="int8"), True, "atten fp16 accum"),
     ("int8-mm-sage", dict(weights_dtype="int8"), True, "sage"),
     ("int8-mm-sagefp16", dict(weights_dtype="int8"), True, "sage fp16 accum"),
     ("int6", dict(weights_dtype="int6"), False, "sdpa"),
@@ -155,32 +229,54 @@ block_configs = [
     ("uint4-mm-atten", dict(weights_dtype="uint4"), True, "atten int8"),
     ("fp8sdnq", dict(weights_dtype="float8_e4m3fn_sdnq"), False, "sdpa"),
     ("fp8sdnq-atten", dict(weights_dtype="float8_e4m3fn_sdnq"), False, "atten int8"),
-    ("nvfp4", dict(weights_dtype="float4_e2m1fn", group_size=16), False, "sdpa"),
-    ("nvfp4-atten", dict(weights_dtype="float4_e2m1fn", group_size=16), False, "atten int8"),
+    ("nvfp4", dict(weights_dtype="float4_e2m1fn", group_size=16, scale_dtype="float8_e4m3fn"), False, "sdpa"),
+    ("nvfp4-atten", dict(weights_dtype="float4_e2m1fn", group_size=16, scale_dtype="float8_e4m3fn"), False, "atten int8"),
 ]
 
 # benchmark configs: id, label, kwargs for sdnq_triton_atten (None = external baseline);
-# fp8 configs run only on gpus where the float8 probe passes
+# fp8 configs run only on gpus where the float8 probe passes, accum configs only where the
+# installed sdnq has the use_fp16_accum kwarg
 bench_configs = [
     ("base", "torch sdpa", None),
     ("sage", "sageattention", None), # label resolved to the dispatched kernel by sage_kernel_label
     ("sagefp16", "sage int8 qk + fp16 pv, fp16 accum", None), # sm86 only
     ("amdflash", "triton flash (amd)", None),
+    ("flex", "flex attention, dense", None), # compiled: flex reads its block lists only under compile
+    ("flex-sparse100", "flex + selector, budget 100%", None), # the selector runs but keeps everything, so this row is its overhead alone
+    ("flex-sparse50", "flex + selector, budget 50%", None),
+    ("flex-sparse30", "flex + selector, budget 30%", None),
+    ("flex-sparse15", "flex + selector, budget 15%", None),
+    ("flex-radial30", "flex + static radial band, 30%", None), # density matched control with no per-call producer
     ("noquant", "sdnq, quantized matmul off", dict(do_quantize=False)),
     ("int8", "sdnq int8 qk", dict(matmul_dtype="auto", pv_matmul_dtype="auto")),
+    ("int8-sparse100", "sdnq int8 qk + selector, budget 100%", dict(matmul_dtype="auto", pv_matmul_dtype="auto")), # the selector runs but keeps everything, so this row is its overhead on the quantized kernel
+    ("int8-sparse50", "sdnq int8 qk + selector, budget 50%", dict(matmul_dtype="auto", pv_matmul_dtype="auto")),
+    ("int8-sparse30", "sdnq int8 qk + selector, budget 30%", dict(matmul_dtype="auto", pv_matmul_dtype="auto")),
+    ("int8-sparse15", "sdnq int8 qk + selector, budget 15%", dict(matmul_dtype="auto", pv_matmul_dtype="auto")),
+    ("int8-radial30", "sdnq int8 qk + static radial band, 30%", dict(matmul_dtype="auto", pv_matmul_dtype="auto")), # density matched control with no per-call producer
     ("smooth", "sdnq int8 qk + smooth k", dict(matmul_dtype="auto", pv_matmul_dtype="auto", smooth_k=True)),
     ("hadamard", "sdnq int8 qk + hadamard", dict(matmul_dtype="auto", pv_matmul_dtype="auto", use_hadamard=True)),
     ("smooth_hadamard", "sdnq int8 qk + smooth + hadamard", dict(matmul_dtype="auto", pv_matmul_dtype="auto", smooth_k=True, use_hadamard=True)),
     ("fp16pv", "sdnq int8 qk + fp16 pv", dict(matmul_dtype="auto", pv_matmul_dtype="float16")),
+    ("fp16pv-accum", "sdnq int8 qk + fp16 pv, scaled fp16 accum", dict(matmul_dtype="auto", pv_matmul_dtype="float16", use_fp16_accum=True)),
     ("int8pv", "sdnq int8 qk + int8 pv", dict(matmul_dtype="auto", pv_matmul_dtype="int8")),
     ("fp8pv", "sdnq int8 qk + fp8 pv", dict(matmul_dtype="auto", pv_matmul_dtype="float8_e4m3fn")),
+    ("pvaccum", "sdnq int8 qk + unquantized pv, fp16 accum (unsafe)", dict(matmul_dtype="auto", pv_matmul_dtype="disabled", use_fp16_accum=True)),
     ("full", "sdnq int8 qk + smooth + hadamard + int8 pv", dict(matmul_dtype="auto", pv_matmul_dtype="int8", smooth_k=True, use_hadamard=True)),
     ("fp16qk", "sdnq fp16 qk", dict(matmul_dtype="float16", pv_matmul_dtype="auto")),
+    ("fp16full", "sdnq fp16 qk + fp16 pv", dict(matmul_dtype="float16", pv_matmul_dtype="float16")),
+    ("fp16full-accum", "sdnq fp16 qk + fp16 pv, scaled fp16 accum", dict(matmul_dtype="float16", pv_matmul_dtype="float16", use_fp16_accum=True)),
     ("fp8qk", "sdnq fp8 qk", dict(matmul_dtype="float8_e4m3fn", pv_matmul_dtype="auto")),
     ("fp8full", "sdnq fp8 qk + fp8 pv", dict(matmul_dtype="float8_e4m3fn", pv_matmul_dtype="float8_e4m3fn")),
 ]
-# external baselines are compared against but never starred or recommended as sdnq configs
-external_config_ids = ("base", "sage", "sagefp16", "amdflash")
+# external baselines are compared against but never starred or recommended as sdnq configs;
+# the unsafe accum mode is measured and displayed under the same rule, since its overflow
+# tail lives outside what mean error can see
+# baselines and non-sdnq rows: reported, never recommended as an sdnq setting, and the sparse
+# rows are lossy by design so a recommendation must not pick one for being fast
+external_config_ids = ("base", "sage", "sagefp16", "amdflash", "flex")
+sparse_config_ids = ("flex-sparse100", "flex-sparse50", "flex-sparse30", "flex-sparse15", "flex-radial30", "int8-sparse100", "int8-sparse50", "int8-sparse30", "int8-sparse15", "int8-radial30")
+unsafe_config_ids = ("pvaccum",)
 # every preset runs the full config list (availability gates still apply per config); only
 # hard technical exclusions live here, never runtime trims. sd15: compiling hadamard with
 # a non pow2 head dim currently hangs torch inductor
@@ -209,7 +305,7 @@ dequant_dtype_configs = [
     ("uint2", "uint2", dict(weights_dtype="uint2")),
     ("fp8", "float8_e4m3fn", dict(weights_dtype="float8_e4m3fn")),
     ("fp8sdnq", "float8_e4m3fn_sdnq", dict(weights_dtype="float8_e4m3fn_sdnq")),
-    ("nvfp4", "float4_e2m1fn g16", dict(weights_dtype="float4_e2m1fn", group_size=16)),
+    ("nvfp4", "float4_e2m1fn g16", dict(weights_dtype="float4_e2m1fn", group_size=16, scale_dtype="float8_e4m3fn")),
 ]
 # svd/hadamard variants measured on top of these dtypes at the first dequant shape; low bits are
 # where rotation is expected to pay, int8 is the control
@@ -254,6 +350,7 @@ atten_settings = [
     ("sdnq_attention_pv_matmul_type", "PV MatMul type"),
     ("sdnq_attention_smooth_k", "Use Smooth K"),
     ("sdnq_attention_use_hadamard", "Use Hadamard"),
+    ("sdnq_attention_use_fp16_accum", "Use FP16 Accumulation"),
     ("sdnq_attention_hadamard_group_size", "Hadamard Group Size"),
 ]
 
@@ -266,17 +363,22 @@ def parse_cli():
     parser.add_argument("--dequant-sweeps", type=str, default="all", help=f"comma-separated setting sweeps in the dequant section: {', '.join(all_dequant_sweeps)}; 'all' or 'none' (default: %(default)s)")
     parser.add_argument("--mm-backends", type=str, default="none", help=f"comma-separated quantized-matmul backends to compare in one run: {', '.join(all_mm_backends)}; 'none' benches only the backend this device selects (default: %(default)s)")
     parser.add_argument("--mm-rounds", type=int, default=2, help="alternating rounds per matmul backend, fastest kept, so clock drift cancels instead of favouring one backend (default: %(default)s)")
+    parser.add_argument("--configs", type=str, default="all", help=f"comma-separated attention configs: {', '.join(config_id for config_id, _label, _kwargs in bench_configs)}; 'all' runs every one (default: %(default)s)")
     parser.add_argument("--block-configs", type=str, default="all", help=f"comma-separated combined block configs: {', '.join(config_id for config_id, _w, _mm, _a in block_configs)}; 'all' runs every one (default: %(default)s)")
-    parser.add_argument("--shapes", type=str, default=default_shapes, help=f"comma-separated attention shape presets: {', '.join(shape_presets)}; 'all' runs {', '.join(full_run)} (default: %(default)s)")
+    parser.add_argument("--block-geometries", type=str, default=default_block_geometries, help=f"comma-separated block geometries: {', '.join(block_geometries)}; 'all' runs every one (default: %(default)s)")
+    parser.add_argument("--shapes", type=str, default=default_shapes, help=f"comma-separated attention shape presets: {', '.join(shape_presets)}; 'all' runs {', '.join(full_run)}, 'sparse' and 'gate' run the sparse and crossover lists (default: %(default)s)")
     parser.add_argument("--iters", type=int, default=12, help="minimum timed iterations per config, scaled up for fast kernels (default: %(default)s)")
     parser.add_argument("--warmup", type=int, default=4, help="minimum warmup iterations per config, scaled up for fast kernels (default: %(default)s)")
     parser.add_argument("--skip-checks", action="store_true", help="skip kernel correctness checks")
     parser.add_argument("--skip-bench", action="store_true", help="skip benchmarks, run checks and the fp8 and compile probes only")
     parser.add_argument("--dtype", type=str, default="auto", choices=["auto", "bf16", "fp16"], help="tensor dtype for benchmarks; auto uses the dtype the webui selected for this gpu (default: %(default)s)")
-    parser.add_argument("--config-timeout", type=int, default=300, help="best effort: abort a config whose compile plus first call exceeds this many seconds, 0 disables; cannot interrupt native-level hangs (default: %(default)s)")
-    parser.add_argument("--save", type=str, default=None, help="write a plain-text copy of all tables and notes to this file; keeps colors and live progress on the terminal, unlike piping through tee")
-    parser.add_argument("--json", type=str, default=None, help="write structured results (environment, probes, per-shape and dequant timings, recommendations) to this file")
+    parser.add_argument("--config-timeout", type=int, default=None, help="best effort: abort a config whose compile plus first call exceeds this many seconds, 0 disables; cannot interrupt native-level hangs (default: 300, or the limit a preset or block geometry declares for itself)")
+    parser.add_argument("--save", type=str, default="auto", help="plain-text copy of all tables and notes; 'auto' (default) names it <gpu>-t<torch>-<date>.txt in the output directory, 'none' disables, anything else is used as the path")
+    parser.add_argument("--json", type=str, default="auto", help="structured results (environment, probes, per-shape and dequant timings, recommendations); 'auto' (default) names it <gpu>-t<torch>-<date>.json in the output directory, 'none' disables, anything else is used as the path")
+    parser.add_argument("--outdir", type=str, default=None, help="directory for auto-named outputs (default: $SDNQ_BENCH_DIR, or benchmarks/ under the sdnext root)")
     args = parser.parse_args()
+    args.timeout_flag = args.config_timeout # None lets a preset or block geometry declare its own limit
+    args.config_timeout = resolve_timeout(args.timeout_flag)
     sys.argv = sys.argv[:1] # sdnext parses argv again on import and rejects unknown arguments
     return args
 
@@ -357,13 +459,13 @@ def load_sdnext():
         with capture_console_output() as startup_log:
             from modules import shared as shared_module
             from modules import devices as devices_module
-            from modules.sdnq.kernels.triton_atten import sdnq_triton_atten as atten
+            from sdnq.kernels.triton_atten import sdnq_triton_atten as atten
     except BaseException as e: # pylint: disable=broad-exception-caught # SystemExit is not an Exception: the bootstrap exits on a failed torch or library import
         if isinstance(e, KeyboardInterrupt):
             raise
         detail = f"exited with code {e.code}" if isinstance(e, SystemExit) else f"{type(e).__name__}: {e}"
         console.print(f"[red]sdnext failed to start: {detail}[/red]")
-        text = startup_log["text"].strip()
+        text = startup_log["text"].strip() # pylint: disable=used-before-assignment
         if text:
             console.print(Panel(escape(text[-4000:]), title="sdnext startup log", box=ROUNDED_BOX))
         console.print("run from the sdnext root with the venv active; triton is required")
@@ -380,6 +482,14 @@ def load_sdnext():
     # importing modules.shared installs the configured sdp override hijacks in this process;
     # restore stock sdpa so baselines and references measure torch itself
     torch.nn.functional.scaled_dot_product_attention = stock_sdpa
+    # the triton autotune hijack draws its own rich progress bar on the logger console during
+    # sweeps; a second live display on this tty tramples the benchmark's live tables (stale
+    # border lines left in scrollback), so disarm the bar and keep the hijack's bookkeeping
+    try:
+        from modules import sd_hijack_triton
+        sd_hijack_triton.start_progress = lambda name, total: (None, None)
+    except Exception:
+        pass
     shared = shared_module
     devices = devices_module
     sdnq_triton_atten = atten
@@ -387,6 +497,103 @@ def load_sdnext():
     # display; failures still surface as exceptions in the tables
     logging.getLogger("torch._inductor").setLevel(logging.CRITICAL + 1)
     return True
+
+
+def atten_supports_fp16_accum():
+    # accum rows need the use_fp16_accum kwarg; skip them on older sdnq builds instead of
+    # failing every row with a TypeError. the kernel entry is wrapped by an inference-context
+    # decorator, so unwrap before reading the signature
+    if sdnq_triton_atten is None:
+        return False
+    try:
+        return "use_fp16_accum" in inspect.signature(inspect.unwrap(sdnq_triton_atten)).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def atten_supports_block_mask():
+    # the sdnq sparse rows feed the kernel's block_mask kwarg; skip them on builds without it
+    if sdnq_triton_atten is None:
+        return False
+    try:
+        return "block_mask" in inspect.signature(inspect.unwrap(sdnq_triton_atten)).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def triton_mm_supports_fp16_accum():
+    try:
+        from sdnq.kernels import triton_mm, triton_scaled_mm
+        return hasattr(triton_mm, "USE_FP16_ACCUM") and hasattr(triton_scaled_mm, "USE_FP16_ACCUM")
+    except Exception:
+        return False
+
+
+@contextmanager
+def triton_mm_fp16_accum():
+    # SDNQ_TRITON_MM_USE_FP16_ACCUM is read once at import into module globals that the
+    # kernel wrappers reread per call (they are triton_op custom ops, so the read happens at
+    # runtime even under torch.compile), and the flag is part of the autotune key, so both
+    # variants cache side by side. sdnq_triton_mm holds its own imported copy of the global,
+    # so both module namespaces get the flip
+    from sdnq.kernels import triton_mm, triton_scaled_mm
+    saved = (triton_mm.USE_FP16_ACCUM, triton_scaled_mm.USE_FP16_ACCUM)
+    triton_mm.USE_FP16_ACCUM = True
+    triton_scaled_mm.USE_FP16_ACCUM = True
+    try:
+        yield
+    finally:
+        triton_mm.USE_FP16_ACCUM, triton_scaled_mm.USE_FP16_ACCUM = saved
+
+
+flex_budgets = {"flex-sparse100": 1.0, "flex-sparse50": 0.50, "flex-sparse30": 0.30, "flex-sparse15": 0.15}
+sdnq_sparse_budgets = {"int8-sparse100": 1.0, "int8-sparse50": 0.50, "int8-sparse30": 0.30, "int8-sparse15": 0.15}
+
+
+def is_sdnq_sparse(config_id):
+    return config_id in sdnq_sparse_budgets or config_id == "int8-radial30"
+
+
+def make_sdnq_sparse_fn(config_id, q, k, v, attn_mask, kwargs, causal, gqa):
+    """The producer the flex rows time, feeding the quantized kernel's block mask input instead."""
+    from modules.attention.sparse import selector as sparse_selector
+
+    def attend(selection):
+        return sdnq_triton_atten(q, k, v, attn_mask=attn_mask, is_causal=causal, enable_gqa=gqa, block_mask=selection.keep, block_mask_m=selection.block_q, block_mask_n=selection.block_kv, **kwargs)
+    if config_id == "int8-radial30":
+        static = sparse_selector.radial_blocks(q.shape[-2], k.shape[-2], 0.30, sparse_selector.SparseSpec(), q.device)
+        return lambda: attend(static)
+    spec = sparse_selector.SparseSpec(budget=sdnq_sparse_budgets[config_id], force=True)
+    cache_key = ("bench", config_id, tuple(q.shape), tuple(k.shape))
+    return lambda: attend(sparse_selector.select_blocks(q, k, spec, cache_key=cache_key))
+
+
+def flex_available():
+    try:
+        import modules.attention.sparse.flex # pylint: disable=unused-import
+        return torch.cuda.is_available()
+    except Exception:
+        return False
+
+
+def make_flex_fn(config_id, q, k, v, scale, gqa):
+    """Time the selector inside the attention it accelerates; a producer measured on its own looks free and is not."""
+    from modules.attention.sparse import flex as sparse_flex, selector as sparse_selector
+    call = sparse_flex.flex_call()
+    if config_id == "flex":
+        return lambda: call(q, k, v, scale=scale, enable_gqa=gqa)
+    if config_id == "flex-radial30":
+        # a static pattern is built once by construction, which is exactly the advantage it has to defend
+        static = sparse_flex.to_block_mask(sparse_selector.radial_blocks(q.shape[-2], k.shape[-2], 0.30, sparse_selector.SparseSpec(), q.device))
+        return lambda: call(q, k, v, block_mask=static, scale=scale, enable_gqa=gqa)
+    spec = sparse_selector.SparseSpec(budget=flex_budgets[config_id], force=True)
+
+    cache_key = ("bench", config_id, tuple(q.shape), tuple(k.shape)) # the webui caches the geometry per layout, so measure that path
+
+    def run():
+        selection = sparse_selector.select_blocks(q, k, spec, cache_key=cache_key)
+        return call(q, k, v, block_mask=sparse_flex.to_block_mask(selection), scale=scale, enable_gqa=gqa)
+    return run
 
 
 def sage_attention():
@@ -415,14 +622,15 @@ def sage_kernel_label():
     except Exception:
         return "sageattention"
     fp8_accum = "fp32+fp16" if cuda_version >= (12, 8) else "fp32+fp32" # sageattention2++ needs cuda 12.8
-    if capability == (7, 5):
-        return "sage int8 qk + fp16 pv, triton"
-    if capability in {(8, 0), (8, 6), (8, 7)}:
-        return "sage int8 qk + fp16 pv, fp32 accum"
-    if capability == (9, 0):
-        return "sage int8 qk + fp8 pv, fp32+fp32 accum"
-    if capability in {(8, 9), (10, 0), (12, 0), (12, 1)}:
-        return f"sage int8 qk + fp8 pv, {fp8_accum} accum"
+    if isinstance(capability, (tuple, list)): # capability is an unhashable dict for non cuda
+        if capability == (7, 5):
+            return "sage int8 qk + fp16 pv, triton"
+        if capability in {(8, 0), (8, 6), (8, 7)}:
+            return "sage int8 qk + fp16 pv, fp32 accum"
+        if capability == (9, 0):
+            return "sage int8 qk + fp8 pv, fp32+fp32 accum"
+        if capability in {(8, 9), (10, 0), (12, 0), (12, 1)}:
+            return f"sage int8 qk + fp8 pv, {fp8_accum} accum"
     return "sageattention"
 
 
@@ -484,13 +692,23 @@ def make_qkv(batch, heads, tokens, head_dim, structured=True, kv_heads=None, kv_
     return q, k, v
 
 
-def fp32_reference(q, k, v, **kwargs):
+def fp32_reference(q, k, v, head_chunk=0, **kwargs):
     # sdnext enables tf32 globally; a math-backend dispatch fallback would degrade the reference to tf32 precision
     tf32_matmul = torch.backends.cuda.matmul.allow_tf32
     tf32_cudnn = torch.backends.cudnn.allow_tf32
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     try:
+        if head_chunk and not kwargs.get("enable_gqa") and q.shape[1] > head_chunk:
+            # head-sliced reference: bounds the fp32 peak on very long sequences; gqa shapes
+            # keep the one-shot path since slicing q heads would have to regroup kv heads
+            attn_mask = kwargs.pop("attn_mask", None)
+            outs = []
+            for start in range(0, q.shape[1], head_chunk):
+                heads = slice(start, start + head_chunk)
+                mask_slice = attn_mask[:, heads] if attn_mask is not None and attn_mask.shape[1] > 1 else attn_mask
+                outs.append(torch.nn.functional.scaled_dot_product_attention(q[:, heads].to(torch.float32), k[:, heads].to(torch.float32), v[:, heads].to(torch.float32), attn_mask=mask_slice, **kwargs))
+            return torch.cat(outs, dim=1)
         return torch.nn.functional.scaled_dot_product_attention(q.to(torch.float32), k.to(torch.float32), v.to(torch.float32), **kwargs)
     finally:
         torch.backends.cuda.matmul.allow_tf32 = tf32_matmul
@@ -580,6 +798,13 @@ def live_progress():
     return progress, task
 
 
+def resolve_timeout(flag, declared=None):
+    # the cli flag wins when given; otherwise a preset or block geometry may declare its own limit
+    if flag is not None:
+        return flag
+    return 300 if declared is None else declared
+
+
 @contextmanager
 def time_limit(seconds, label):
     # torch.compile can spin indefinitely in sympy/inductor on pathological graphs
@@ -660,8 +885,19 @@ def run_drift_sigma():
 
 drift_override = None
 verdict_z = 1.28 # one-sided 90%: an on/off verdict is only stated when its margin test clears this
-# per-test z holding the family-wise confidence at 90% across k tested candidates (sidak)
-sidak_z = {1: 1.28, 2: 1.63, 3: 1.82, 4: 1.95}
+# split instruments A and B differ systematically (strided views out of the fused projection vs
+# contiguous standalone tensors): 0.1-2.5% over 19 same-kernel rows at h3, far below the 17-25% hadamard gap
+split_instrument_offset = 0.05
+
+
+def sidak_z_for(count):
+    # per-test z holding the family-wise confidence of verdict_z across count candidates
+    # (sidak): the selected best of several noisy rows sits low by selection, so testing
+    # it at the single-test z would overstate confidence
+    if count <= 1:
+        return verdict_z
+    single = statistics.NormalDist().cdf(verdict_z)
+    return statistics.NormalDist().inv_cdf(single ** (1.0 / count))
 
 # the synthetic-tensor errors are seed-fixed math and land within a few percent across
 # nvidia, amd and intel gpus; a value outside its band means the measurement itself is
@@ -718,7 +954,7 @@ def fp8_compile_gate_flag():
     # False on gpus where sdnq upcasts e4m3 storage to the scale dtype before the compiled
     # dequant, because triton cannot convert e4m3 there; absent on builds without the gate
     try:
-        from modules.sdnq import kernel_wrappers as sdnq_kernel_wrappers
+        from sdnq import kernel_wrappers as sdnq_kernel_wrappers
         return getattr(sdnq_kernel_wrappers, "is_fp8_compile_supported", None)
     except Exception:
         return None
@@ -734,13 +970,13 @@ def fp8_failure_is_capability(detail):
 def print_environment(fp8_result, prep_status, prep_detail, weight_dequant_result=None):
     device = torch.device(torch_device)
     capability = torch_device_module.get_device_capability(device)
-    # backend runtime versions (cuda/cudnn/driver, hip, ipex, openvino, directml) so a shared
+    # backend runtime versions (cuda/cudnn/driver, hip, ipex, openvino) so a shared
     # report identifies the stack without inferring it from the torch version string
     try:
         gpu_info = devices.get_gpu_info() or {}
     except Exception:
         gpu_info = {}
-    runtime_versions = {key: gpu_info[key] for key in ("cuda", "hip", "cudnn", "driver", "ipex", "openvino", "directml") if gpu_info.get(key)}
+    runtime_versions = {key: gpu_info[key] for key in ("cuda", "hip", "cudnn", "driver", "ipex", "openvino") if gpu_info.get(key)}
     runtime_line = f"python: {sys.version.split()[0]} ({sys.platform})  backend: {getattr(devices, 'backend', 'unknown')}"
     if runtime_versions:
         runtime_line += "  " + "  ".join(f"{key}: {value}" for key, value in runtime_versions.items())
@@ -757,7 +993,7 @@ def print_environment(fp8_result, prep_status, prep_detail, weight_dequant_resul
             lines.append(f"float8_e4m3fn matmul: [red]not supported on this gpu, selecting it fails generation[/red] [dim]({escape(fp8_result['qk'][1])})[/dim]")
         else:
             lines.append(f"float8_e4m3fn matmul: [red]failed to compile in this environment, selecting it fails generation[/red]; the error is not the hardware-capability signature, a torch or triton issue is more likely than the gpu [dim]({escape(fp8_result['qk'][1])})[/dim]")
-    lines.append(f"sdnq attention enabled in current config: {'[green]yes[/green]' if 'SDNQ attention' in shared.opts.sdp_overrides else '[yellow]no, enable via Compute Settings -> SDP overrides (requires restart)[/yellow]'}")
+    lines.append(f"sdnq attention enabled in current config: {'[green]yes[/green]' if 'SDNQ attention' in shared.opts.cross_attention_optimization else '[yellow]no, enable via Compute Settings -> Cross Attention (requires restart)[/yellow]'}")
     if prep_status == "disabled":
         lines.append("compiled input prep: torch.compile disabled in config, input prep runs eager")
     elif prep_status == "working":
@@ -765,9 +1001,9 @@ def print_environment(fp8_result, prep_status, prep_detail, weight_dequant_resul
     else:
         lines.append(f"compiled input prep: [red]failing, every sdnq attention call errors at generation[/red] [dim]({escape(prep_detail)})[/dim]")
         if prep_status == "failing_dynamic":
-            lines.append("  fix, verified on this machine: set SDNQ_COMPILE_KWARGS='{\"dynamic\": false}' (recompiles per shape); or install msvc build tools; or disable Compute Settings -> SDNQ -> Dequantize using torch.compile")
+            lines.append("  fix, verified on this machine: set SDNQ_COMPILE_KWARGS='{\"dynamic\": false}' (recompiles per shape); or install msvc build tools; or set SDNQ_USE_TORCH_COMPILE=0")
         else:
-            lines.append("  fix: install a host c++ compiler (msvc build tools on windows), or disable Compute Settings -> SDNQ -> Dequantize using torch.compile")
+            lines.append("  fix: install a host c++ compiler (msvc build tools on windows), or set SDNQ_USE_TORCH_COMPILE=0")
     if weight_dequant_result is not None:
         gate_flag = fp8_compile_gate_flag()
         e4m3_ok, e4m3_detail = weight_dequant_result["float8_e4m3fn"]
@@ -779,16 +1015,20 @@ def print_environment(fp8_result, prep_status, prep_detail, weight_dequant_resul
             if gate_flag is False:
                 lines.append(f"  sdnq upcasts e4m3 weights to {dtype_label()} before the compiled dequant, so generation is safe and the fp8 rows below are measured that way (SDNQ_ALLOW_FP8_COMPILE overrides)")
             elif gate_flag is None:
-                lines.append("  [red]this sdnq build has no fp8 compile gate: loading fp8 storage weights with Dequantize using torch.compile enabled fails at generation[/red]")
+                lines.append("  [red]this sdnq build has no fp8 compile gate: loading fp8 storage weights with sdnq torch.compile active fails at generation (SDNQ_USE_TORCH_COMPILE=0 avoids it)[/red]")
         e5m2_verdict = "[green]supported[/green]" if e5m2_ok else f"[red]fails[/red] [dim]({escape(e5m2_detail)})[/dim]"
         lines.append(f"compiled weight dequant, float8_e5m2 storage: {e5m2_verdict}")
-    overrides = [f"{key}={value}" for key, value in os.environ.items() if key.startswith("SDNQ_TRITON_ATTEN") or key.startswith("SDNQ_ALLOW_FP8") or key.startswith("SDNQ_COMPILE")]
+    if not atten_supports_fp16_accum():
+        lines.append("fp16 accumulation kwarg: [yellow]absent in this sdnq build, accum rows skipped[/yellow]")
+    if not atten_supports_block_mask():
+        lines.append("block mask kwarg: [yellow]absent in this sdnq build, sdnq sparse rows skipped[/yellow]")
+    overrides = [f"{key}={value}" for key, value in os.environ.items() if key.startswith("SDNQ_TRITON_ATTEN") or key.startswith("SDNQ_TRITON_MM") or key.startswith("SDNQ_ALLOW_FP8") or key.startswith("SDNQ_COMPILE")]
     if overrides:
         lines.append(f"env overrides: {' '.join(overrides)}")
     emit(Panel("\n".join(lines), title="environment", box=ROUNDED_BOX))
     report["environment"] = dict(
         device=torch_device_module.get_device_name(device),
-        capability=f"{capability[0]}.{capability[1]}",
+        capability=capability, # non cuda returns a dict here
         python=sys.version.split()[0],
         platform=sys.platform,
         backend=str(getattr(devices, "backend", None)),
@@ -798,10 +1038,43 @@ def print_environment(fp8_result, prep_status, prep_detail, weight_dequant_resul
         dtype=dtype_label(),
         **runtime_versions,
         fp8_attention_matmul=fp8_result["qk"][0] if fp8_result is not None else None,
+        atten_fp16_accum=atten_supports_fp16_accum(),
+        atten_block_mask=atten_supports_block_mask(),
+        triton_mm_fp16_accum=os.environ.get("SDNQ_TRITON_MM_USE_FP16_ACCUM", None),
         compiled_input_prep=prep_status,
         fp8_compile_gate=fp8_compile_gate_flag(),
         weight_dequant_compile={name: dict(ok=ok, detail=detail) for name, (ok, detail) in (weight_dequant_result or {}).items()},
     )
+
+
+def resolve_output_paths(args):
+    # auto outputs follow the archive convention <gpu>-t<torch major.minor>-<mondd>, one
+    # stem shared by the txt/json pair, suffixed -2, -3... when the pair already exists
+    args.save = None if str(args.save).strip().lower() in {"none", ""} else args.save
+    args.json = None if str(args.json).strip().lower() in {"none", ""} else args.json
+    if args.save != "auto" and args.json != "auto":
+        return
+    try:
+        gpu = torch_device_module.get_device_name(torch.device(torch_device))
+    except Exception:
+        gpu = "gpu"
+    drop = {"nvidia", "geforce", "rtx", "gtx", "amd", "radeon", "rx", "intel", "arc", "graphics", "apple", "laptop", "gpu"}
+    tokens = ["".join(ch for ch in token if ch.isalnum()) for token in gpu.lower().replace("(r)", " ").replace("(tm)", " ").split()]
+    tokens = [token for token in tokens if token and token not in drop]
+    gpu_id = "".join(tokens) or "gpu"
+    torch_digits = "".join(str(torch.__version__).split("+", maxsplit=1)[0].split(".")[:2])
+    stem = f"{gpu_id}-t{torch_digits}-{time.strftime('%b%d').lower()}"
+    outdir = args.outdir or os.environ.get("SDNQ_BENCH_DIR", None) or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "benchmarks")
+    outdir = os.path.expanduser(outdir)
+    os.makedirs(outdir, exist_ok=True)
+    candidate, counter = stem, 1
+    while os.path.exists(os.path.join(outdir, f"{candidate}.txt")) or os.path.exists(os.path.join(outdir, f"{candidate}.json")):
+        counter += 1
+        candidate = f"{stem}-{counter}"
+    if args.save == "auto":
+        args.save = os.path.join(outdir, f"{candidate}.txt")
+    if args.json == "auto":
+        args.json = os.path.join(outdir, f"{candidate}.json")
 
 
 def print_banner(selected, sections, args):
@@ -830,13 +1103,13 @@ def probe_fp8():
     # toggling torch._dynamo.config.disable: torch 2.13+ raises "found no compiled frames"
     # for fullgraph-compiled functions called inside a disable window
     try:
-        from modules.sdnq import kernel_wrappers as sdnq_kernel_wrappers
+        from sdnq import kernel_wrappers as sdnq_kernel_wrappers
         is_fp8_mm_supported = getattr(sdnq_kernel_wrappers, "is_fp8_mm_supported", True)
     except Exception:
         is_fp8_mm_supported = True
     if not is_fp8_mm_supported:
         return dict(qk=(False, "FP8 matmul is not supported in this architecture"), pv=(False, "FP8 matmul is not supported in this architecture"))
-    from modules.sdnq.kernels import triton_atten as atten_module
+    from sdnq.kernels import triton_atten as atten_module
     q, k, v = make_qkv(1, 2, 256, 64, structured=False)
     result = {}
     compiled_prep = atten_module.get_attn_inputs
@@ -863,7 +1136,8 @@ def probe_compiled_prep():
     # host c++ compiler (msvc on windows) fails every sdnq attention call at generation.
     # must run before any other sdnq_triton_atten call: a prior eager run masks the
     # cold-start failure the webui hits
-    if not shared.opts.sdnq_dequantize_compile:
+    from sdnq.common import use_torch_compile
+    if not use_torch_compile:
         return "disabled", None
     q, k, v = make_qkv(1, 2, 256, 64, structured=False)
     with console.status("probing compiled input prep (compiles on first run, cached afterwards)"):
@@ -875,7 +1149,7 @@ def probe_compiled_prep():
             torch._dynamo.reset() # pylint: disable=protected-access # drop failed compile state
             detail = f"{type(e).__name__}: {error_summary(e, 120)}"
     # check whether the dynamic=false workaround holds
-    from modules.sdnq.kernels import triton_atten as atten_module
+    from sdnq.kernels import triton_atten as atten_module
     compiled_prep = atten_module.get_attn_inputs
     inner = getattr(compiled_prep, "_torchdynamo_orig_callable", None)
     if inner is None:
@@ -905,44 +1179,64 @@ def make_source_weight(out_features, in_features, seed=1234):
 
 
 class BenchBlock(torch.nn.Module):
-    # dit-style block: fused qkv self-attention plus a gelu mlp, both with residuals; the
-    # attention_fn attribute is set per benchmark config (stock sdpa or sdnq attention)
-    def __init__(self, hidden, heads, mlp_dim, device=None, dtype=None):
+    # dit-style block: fused qkv self-attention plus a gelu or swiglu mlp, both with residuals;
+    # head_dim decouples attention width from hidden for models whose attention is wider than
+    # the residual stream; the attention_fn attribute is set per benchmark config
+    def __init__(self, hidden, heads, mlp_dim, head_dim=None, mlp="gelu", device=None, dtype=None):
         super().__init__()
         self.heads = heads
+        self.head_dim = head_dim if head_dim is not None else hidden // heads
+        self.mlp = mlp
+        inner = heads * self.head_dim
         self.norm1 = torch.nn.LayerNorm(hidden, elementwise_affine=False, device=device, dtype=dtype)
         self.norm2 = torch.nn.LayerNorm(hidden, elementwise_affine=False, device=device, dtype=dtype)
-        self.qkv = torch.nn.Linear(hidden, hidden * 3, bias=False, device=device, dtype=dtype)
-        self.proj = torch.nn.Linear(hidden, hidden, bias=False, device=device, dtype=dtype)
+        self.qkv = torch.nn.Linear(hidden, inner * 3, bias=False, device=device, dtype=dtype)
+        self.proj = torch.nn.Linear(inner, hidden, bias=False, device=device, dtype=dtype)
         self.up = torch.nn.Linear(hidden, mlp_dim, bias=False, device=device, dtype=dtype)
+        if mlp == "swiglu":
+            self.gate = torch.nn.Linear(hidden, mlp_dim, bias=False, device=device, dtype=dtype)
         self.down = torch.nn.Linear(mlp_dim, hidden, bias=False, device=device, dtype=dtype)
         self.attention_fn = None
 
     def forward(self, x):
-        batch, tokens, channels = x.shape
+        batch, tokens, _channels = x.shape
         h = self.norm1(x)
-        qkv = self.qkv(h).view(batch, tokens, 3, self.heads, channels // self.heads).permute(2, 0, 3, 1, 4)
-        attn = self.attention_fn(qkv[0], qkv[1], qkv[2]).transpose(1, 2).reshape(batch, tokens, channels)
+        qkv = self.qkv(h).view(batch, tokens, 3, self.heads, self.head_dim).permute(2, 0, 3, 1, 4)
+        attn = self.attention_fn(qkv[0], qkv[1], qkv[2]).transpose(1, 2).reshape(batch, tokens, self.heads * self.head_dim)
         x = x + self.proj(attn)
         h = self.norm2(x)
+        if self.mlp == "swiglu":
+            return x + self.down(torch.nn.functional.silu(self.gate(h)) * self.up(h))
         return x + self.down(torch.nn.functional.gelu(self.up(h)))
 
 
+def build_block_module(dtype=None):
+    # construct a block for the active geometry; every construction site goes through here so
+    # geometry keys are read in exactly one place
+    return BenchBlock(
+        block_geometry["hidden"], block_geometry["heads"], block_geometry["mlp_dim"],
+        head_dim=block_geometry.get("head_dim"), mlp=block_geometry.get("mlp", "gelu"),
+        device=torch_device, dtype=dtype if dtype is not None else bench_dtype,
+    )
+
+
 def make_block_master():
-    # one master weight set shared by every block config, so all rows quantize identical weights
-    hidden, heads, mlp_dim = block_geometry["hidden"], block_geometry["heads"], block_geometry["mlp_dim"]
-    block = BenchBlock(hidden, heads, mlp_dim, device=torch_device, dtype=bench_dtype)
+    # one master weight set shared by every block config, so all rows quantize identical weights;
+    # seed order keeps gelu geometries bitwise stable, swiglu appends its gate after up
+    block = build_block_module()
+    linears = [block.qkv, block.proj, block.up, block.down]
+    if hasattr(block, "gate"):
+        linears.append(block.gate)
     with torch.no_grad():
-        for seed, linear in enumerate((block.qkv, block.proj, block.up, block.down), start=1):
+        for seed, linear in enumerate(linears, start=1):
             linear.weight.copy_(make_source_weight(linear.out_features, linear.in_features, seed=seed))
     return {key: value.clone() for key, value in block.state_dict().items()}
 
 
 def build_bench_block(master_sd, weights_cfg, use_mm, attention_spec):
-    from modules.sdnq import SDNQConfig
-    from modules.sdnq.quantizer import apply_sdnq_to_module
-    hidden, heads, mlp_dim = block_geometry["hidden"], block_geometry["heads"], block_geometry["mlp_dim"]
-    block = BenchBlock(hidden, heads, mlp_dim, device=torch_device, dtype=bench_dtype)
+    from sdnq import SDNQConfig
+    from sdnq.quantizer import apply_sdnq_to_module
+    block = build_block_module()
     block.load_state_dict(master_sd)
     block.eval()
     for param in block.parameters():
@@ -981,8 +1275,8 @@ def make_quantized_linear(weight, weights_dtype, group_size=0, use_quantized_mat
     # quantize through the same entry point model loading uses, so forward benches measure
     # the production wrapper classes and dequantizer configuration; returns the quantize wall
     # time, a one-shot measurement of what on-the-fly quantization pays per layer at load
-    from modules.sdnq import SDNQConfig
-    from modules.sdnq.quantizer import sdnq_quantize_layer
+    from sdnq import SDNQConfig
+    from sdnq.quantizer import sdnq_quantize_layer
     out_features, in_features = weight.shape
     linear = torch.nn.Linear(in_features, out_features, bias=False, device=device, dtype=bench_dtype)
     with torch.no_grad():
@@ -1001,8 +1295,9 @@ def make_quantized_linear(weight, weights_dtype, group_size=0, use_quantized_mat
 def layer_storage_bytes(layer):
     # measured storage of everything the quantized layer keeps: packed weights, scales,
     # zero points and svd factors; sizes on disk and in vram follow this, not the nominal bits
+    from sdnq.common import sdnq_keys
     total = 0
-    for name in ("weight", "scale", "zero_point", "svd_up", "svd_down"):
+    for name in sdnq_keys:
         tensor = getattr(layer, name, None)
         if isinstance(tensor, (torch.Tensor, torch.nn.Parameter)):
             total += tensor.numel() * tensor.element_size()
@@ -1022,20 +1317,41 @@ def dequant_args(layer, upcast_fp8=True):
     # the same graph the instance would compile, including the e4m3 upcast sdnq applies before
     # the compiled dequant on gpus where triton cannot convert it (pre sm_89).
     # upcast_fp8=False keeps the hardware probe honest: it must compile the raw e4m3 weight
+    from sdnq.utils import get_sdnq_params
+    from sdnq.quant_utils import get_hadamard
+
     deq = layer.sdnq_dequantizer
-    weight = layer.weight
-    if upcast_fp8 and weight.dtype == torch.float8_e4m3fn and fp8_compile_gate_flag() is False:
-        weight = weight.to(dtype=layer.scale.dtype)
-    kwargs = dict(
-        zero_point=getattr(layer, "zero_point", None),
-        svd_up=getattr(layer, "svd_up", None),
-        svd_down=getattr(layer, "svd_down", None),
-        dtype=deq.result_dtype,
-        result_shape=deq.result_shape,
-        quantized_weight_shape=deq.quantized_weight_shape,
-        re_quantize_for_matmul=deq.re_quantize_for_matmul or deq.is_packed,
-    )
-    return (deq.weights_dtype, weight, layer.scale), kwargs
+    sdnq_params = get_sdnq_params(layer)
+
+    if deq.use_hadamard:
+        hadamard = get_hadamard(deq.hadamard_group_size, dtype=deq.result_dtype, device=sdnq_params["weight"].device)
+    else:
+        hadamard = None
+
+    if upcast_fp8 and fp8_compile_gate_flag() is False:
+        if sdnq_params["scale"].dtype == torch.float8_e4m3fn:
+            sdnq_params["scale"] = sdnq_params["scale"].to(dtype=sdnq_params["scale_2"].dtype if sdnq_params["scale_2"] is not None else deq.result_dtype)
+        if sdnq_params["zero_point"] is not None and sdnq_params["zero_point"].dtype == torch.float8_e4m3fn:
+            sdnq_params["zero_point"] = sdnq_params["zero_point"].to(dtype=sdnq_params["zero_point_scale"].dtype if sdnq_params["zero_point_scale"] is not None else deq.result_dtype)
+        if sdnq_params["weight"].dtype == torch.float8_e4m3fn:
+            sdnq_params["weight"] = sdnq_params["weight"].to(dtype=sdnq_params["scale"].dtype)
+
+    weight = sdnq_params.pop("weight")
+    scale = sdnq_params.pop("scale")
+
+    sdnq_params["hadamard"] = hadamard
+    sdnq_params["use_codebook"] = deq.use_codebook
+    sdnq_params["use_codebook_scale"] = deq.use_codebook_scale
+    sdnq_params["group_size"] = deq.group_size
+    sdnq_params["result_shape"] = deq.result_shape
+    sdnq_params["quantized_weight_shape"] = deq.quantized_weight_shape
+    sdnq_params["quantized_scale_shape"] = deq.quantized_scale_shape
+    sdnq_params["quantized_zero_point_shape"] = deq.quantized_zero_point_shape
+    sdnq_params["re_quantize_for_matmul"] = deq.re_quantize_for_matmul or deq.is_packed
+    sdnq_params["layer_class_name"] = deq.layer_class_name
+    sdnq_params["dtype"] = deq.result_dtype
+
+    return (deq.weights_dtype, weight, scale), sdnq_params
 
 
 def get_compiled_dequantize_weight():
@@ -1049,7 +1365,7 @@ def get_compiled_dequantize_weight():
         for limit_name in ("recompile_limit", "cache_size_limit", "accumulated_recompile_limit", "accumulated_cache_size_limit"):
             if hasattr(torch._dynamo.config, limit_name): # pylint: disable=protected-access
                 setattr(torch._dynamo.config, limit_name, max(8192, getattr(torch._dynamo.config, limit_name) or 0)) # pylint: disable=protected-access
-        from modules.sdnq.dequantizer import dequantize_weight
+        from sdnq.dequantizer import dequantize_weight
         compiled_dequantize_weight = torch.compile(dequantize_weight, fullgraph=True, dynamic=False)
     return compiled_dequantize_weight
 
@@ -1111,6 +1427,21 @@ def run_correctness():
     ko[:, :, :2, :] *= 1000.0
     checks.append(("stress: 1000x outlier keys", (qs, ko, vs), {}, {}))
     checks.append(("stress: fp16 100x activations", ((qs * 100.0).to(torch.float16), (ks * 100.0).to(torch.float16), (vs * 100.0).to(torch.float16)), {}, {}))
+    # value-side stress: the existing rows perturb k (the qk-quant failure axis); the unsafe
+    # pv accumulation (the accum flag with an unquantized pv, the sage-style fast mode) fails
+    # on v instead. unnormalized softmax weights are <= 1 each until the epilogue normalize,
+    # so near-uniform scores with same-sign values push one 16-wide kv-block dot past the
+    # fp16 max: those rows pass by overflowing, while the scaled paths must stay finite
+    vo = vs.clone()
+    vo[:, :, :2, :] *= 1000.0
+    checks.append(("stress: 1000x outlier values", (qs, ks, vo), {}, {}))
+    qu = qs * 1e-3 # near-zero scores: every unnormalized softmax weight ~1
+    vu = vs.abs() * 10000.0 # same-sign, below the fp16 cast limit
+    checks.append(("stress: uniform attention 10000x values", (qu, ks, vu), {}, {}))
+    if atten_supports_fp16_accum():
+        checks.append(("stress: uniform 10000x values, scaled fp16 accum", (qu, ks, vu), {}, dict(matmul_dtype="float16", pv_matmul_dtype="float16", use_fp16_accum=True)))
+        checks.append(("stress: uniform 10000x values, unsafe pv accum", (qu, ks, vu), {}, dict(pv_matmul_dtype="disabled", use_fp16_accum=True)))
+        checks.append(("stress: bf16 100000x values, unsafe pv accum", (qs.to(torch.bfloat16), ks.to(torch.bfloat16), vs.to(torch.bfloat16) * 100000.0), {}, dict(pv_matmul_dtype="disabled", use_fp16_accum=True)))
 
     table = Table(box=box.SIMPLE_HEAVY)
     table.add_column("code path")
@@ -1118,14 +1449,14 @@ def run_correctness():
     table.add_column("int8 error", justify="right")
     table.add_column("int8 max token", justify="right")
     table.add_column("result", justify="center")
-    panel = Panel(table, title="kernel correctness", subtitle="[dim]small shapes, vs fp32 sdpa reference; stress rows pass on finite output[/dim]", box=ROUNDED_BOX, expand=False)
+    panel = Panel(table, title="kernel correctness", subtitle="[dim]small shapes, vs fp32 sdpa reference; stress rows pass on finite output, unsafe accum rows by overflowing[/dim]", box=ROUNDED_BOX, expand=False)
     failed = []
     details = {}
     # checks target kernel behavior, so the input prep runs eager via a module-global swap.
     # do not toggle torch._dynamo.config.disable for this: newer torch raises "found no
     # compiled frames" when a fullgraph-compiled function is called inside a disable window,
     # failing every check and poisoning the first compiled call afterwards
-    from modules.sdnq.kernels import triton_atten as atten_module
+    from sdnq.kernels import triton_atten as atten_module
     compiled_prep = atten_module.get_attn_inputs
     inner_prep = getattr(compiled_prep, "_torchdynamo_orig_callable", None)
     if inner_prep is not None:
@@ -1148,17 +1479,24 @@ def run_correctness():
                     err_plain = rel_err(plain, ref)
                     err_quant = rel_err(quant, ref)
                     max_err = max_token_err(quant, ref)
-                    finite = bool(torch.isfinite(plain).all().item() and torch.isfinite(quant).all().item())
-                    if name.startswith("stress:"):
+                    finite_quant = bool(torch.isfinite(quant).all().item())
+                    finite = bool(torch.isfinite(plain).all().item()) and finite_quant
+                    expect_overflow = name.endswith("unsafe pv accum")
+                    if expect_overflow:
+                        ok = not finite_quant # the row demonstrates the overflow; finite output means the demonstration failed, not that the mode is safe
+                    elif name.startswith("stress:"):
                         ok = finite
                     else:
                         ok = finite and err_plain < 0.01 and err_quant < 0.2
                     if not ok:
                         failed.append(name)
                     details[name] = dict(kernel_err=err_plain, int8_err=err_quant, max_token_err=max_err, finite=finite, ok=ok)
-                    verdict = "[green]pass[/green]" if ok else "[red]fail[/red]"
-                    if not finite:
+                    if expect_overflow:
+                        verdict = "[yellow]overflows (as designed)[/yellow]" if ok else "[red]did not overflow[/red]"
+                    elif not finite:
                         verdict = "[red]non-finite[/red]"
+                    else:
+                        verdict = "[green]pass[/green]" if ok else "[red]fail[/red]"
                     table.add_row(name, err_cell(err_plain), err_cell(err_quant), err_cell(max_err), verdict)
                 except Exception as e:
                     failed.append(name)
@@ -1185,9 +1523,9 @@ def run_correctness():
 
 def make_prep_fn(q, k, v, attn_mask, kwargs, is_causal=False, enable_gqa=False):
     # mirror sdnq_triton_atten's prep call so the prep column measures the same code path
-    from modules.sdnq.kernels import triton_atten as atten_module
-    from modules.sdnq.quant_utils import get_hadamard, get_hadamard_group_size
-    from modules.sdnq.utils import next_power_of_2
+    from sdnq.kernels import triton_atten as atten_module
+    from sdnq.quant_utils import get_hadamard, get_hadamard_group_size
+    from sdnq.utils import next_power_of_2
     matmul_dtype = kwargs.get("matmul_dtype", "int8")
     do_quantize = kwargs.get("do_quantize", True)
     hadamard_group_size = kwargs.get("hadamard_group_size", 256)
@@ -1209,36 +1547,29 @@ def make_prep_fn(q, k, v, attn_mask, kwargs, is_causal=False, enable_gqa=False):
     return prep
 
 
-def bench_shape(preset, iters, warmup, position=None, config_timeout=300, fp8_result=None):
+def bench_shape(preset, iters, warmup, position=None, config_timeout=None, fp8_result=None, selected=None):
     preset_cfg = shape_presets[preset]
+    config_timeout = resolve_timeout(config_timeout, preset_cfg.get("config_timeout"))
     batch, heads, tokens, head_dim = preset_cfg["batch"], preset_cfg["heads"], preset_cfg["tokens"], preset_cfg["head_dim"]
     kv_tokens = preset_cfg.get("kv_tokens", tokens)
     kv_heads = preset_cfg.get("kv_heads", heads)
     causal = preset_cfg.get("causal", False)
     gqa = kv_heads != heads
     description = preset_cfg["desc"]
+    iters = preset_cfg.get("iters", iters)
+    warmup = preset_cfg.get("warmup", warmup)
+    ref_head_chunk = preset_cfg.get("ref_head_chunk", 0)
     excluded_configs = preset_excluded_configs.get(preset, set())
     if preset == "sd15":
         emit("[yellow]sd15: hadamard configs skipped, compiling hadamard with a non pow2 head dim currently hangs torch inductor[/yellow]")
-    attn_mask = None
-    mask_nan_guard = False
-    if preset == "masked":
-        attn_mask = torch.zeros(batch, 1, 1, tokens, device=torch_device, dtype=torch.bool)
-        attn_mask[..., :int(tokens * 0.75)] = True
-    elif preset == "krea2":
-        # the transformer's segment_mask: text is padded to a fixed 512 tokens ahead of the
-        # image tokens and the padded tail is masked for queries and keys both, so padding
-        # query rows are fully masked and yield nan under sdpa (the model nan_to_num's them)
-        valid = torch.ones(batch, tokens, device=torch_device, dtype=torch.bool)
-        valid[:, 128:512] = False
-        attn_mask = valid.unsqueeze(1).unsqueeze(2) * valid.unsqueeze(1).unsqueeze(3)
-        mask_nan_guard = True
+    attn_mask = build_preset_mask(preset_cfg, torch_device)
+    mask_nan_guard = preset_cfg.get("mask_nan_guard", False)
     sage = sage_attention()
     sage_fp16 = sage_attention_fp16_accum()
     amd_flash = amd_triton_flash()
     selected_configs = []
     for config_id, label, kwargs in bench_configs:
-        if config_id in excluded_configs:
+        if config_id in excluded_configs or (selected is not None and config_id not in selected):
             continue
         if config_id == "sage" and (sage is None or attn_mask is not None or head_dim not in {64, 96, 128} or kv_tokens != tokens or gqa or causal):
             continue
@@ -1246,11 +1577,17 @@ def bench_shape(preset, iters, warmup, position=None, config_timeout=300, fp8_re
             continue
         if config_id == "amdflash" and (amd_flash is None or attn_mask is not None or head_dim > 128 or gqa):
             continue
+        if config_id.startswith("flex") and (not flex_available() or attn_mask is not None or causal or kv_tokens != tokens):
+            continue # a block only mask cannot carry a token mask or a causal rule, and cross attention is not sparsified
+        if is_sdnq_sparse(config_id) and (not atten_supports_block_mask() or causal or kv_tokens != tokens):
+            continue # the kernel composes a token mask with the block mask, so only the causal and cross attention rules apply
         if config_id == "fp8qk" and not (fp8_result and fp8_result["qk"][0]):
             continue
         if config_id == "fp8pv" and not (fp8_result and fp8_result["pv"][0]):
             continue
         if config_id == "fp8full" and not (fp8_result and fp8_result["qk"][0] and fp8_result["pv"][0]):
+            continue
+        if kwargs is not None and kwargs.get("use_fp16_accum") and not atten_supports_fp16_accum():
             continue
         selected_configs.append((config_id, config_label(config_id, label), kwargs))
 
@@ -1285,7 +1622,7 @@ def bench_shape(preset, iters, warmup, position=None, config_timeout=300, fp8_re
         progress.update(task, description=f"{prefix}{preset}: preparing inputs and fp32 reference")
         q, k, v = make_qkv(batch, heads, tokens, head_dim, kv_heads=kv_heads, kv_tokens=kv_tokens)
         scale = head_dim ** -0.5
-        ref = fp32_reference(q, k, v, attn_mask=attn_mask, is_causal=causal, enable_gqa=gqa)
+        ref = fp32_reference(q, k, v, attn_mask=attn_mask, is_causal=causal, enable_gqa=gqa, head_chunk=ref_head_chunk)
         if mask_nan_guard:
             ref = torch.nan_to_num(ref)
         anchor_fn = None
@@ -1304,6 +1641,10 @@ def bench_shape(preset, iters, warmup, position=None, config_timeout=300, fp8_re
             elif config_id == "amdflash":
                 def fn(sm=scale):
                     return amd_flash(q, k, v, sm, is_causal=causal)
+            elif config_id.startswith("flex"):
+                fn = make_flex_fn(config_id, q, k, v, scale, gqa)
+            elif is_sdnq_sparse(config_id):
+                fn = make_sdnq_sparse_fn(config_id, q, k, v, attn_mask, kwargs, causal, gqa)
             else:
                 def fn(kw=kwargs, mask=attn_mask):
                     return sdnq_triton_atten(q, k, v, attn_mask=mask, is_causal=causal, enable_gqa=gqa, **kw)
@@ -1368,7 +1709,8 @@ def bench_shape(preset, iters, warmup, position=None, config_timeout=300, fp8_re
 
 
 def bench_dequant_shape(shape_label, out_features, in_features, iters, warmup, position=None, config_timeout=300, selected_dtypes=None):
-    from modules.sdnq.common import check_torch_compile
+    from sdnq.common import check_torch_compile
+    from sdnq.utils import get_sdnq_params
     compile_on = check_torch_compile()
     dtype_configs = [(dtype_id, label, cfg) for dtype_id, label, cfg in dequant_dtype_configs if selected_dtypes is None or dtype_id in selected_dtypes]
 
@@ -1433,12 +1775,7 @@ def bench_dequant_shape(shape_label, out_features, in_features, iters, warmup, p
                 continue
 
             def eager_fn(current=layer):
-                return current.sdnq_dequantizer(
-                    current.weight, current.scale,
-                    zero_point=getattr(current, "zero_point", None),
-                    svd_up=getattr(current, "svd_up", None), svd_down=getattr(current, "svd_down", None),
-                    skip_compile=True,
-                )
+                return current.sdnq_dequantizer(**get_sdnq_params(current), skip_compile=True)
 
             try:
                 phase("timing eager dequant")
@@ -1478,10 +1815,10 @@ def bench_dequant_shape(shape_label, out_features, in_features, iters, warmup, p
 
             # eager-mode forward: the dequantizer's __call__ resolves dequantize_weight_compiled
             # as a module global at call time, so pointing it at the eager function for the
-            # bench matches the webui with Dequantize using torch.compile off. do not toggle
+            # bench matches the webui with sdnq torch.compile off (SDNQ_USE_TORCH_COMPILE=0). do not toggle
             # torch._dynamo.config.disable instead: code objects called during a disable window
             # keep their skip marking and never compile again in this process
-            from modules.sdnq import dequantizer as dequantizer_module
+            from sdnq import dequantizer as dequantizer_module
             saved_compiled_fn = dequantizer_module.dequantize_weight_compiled
             try:
                 phase("timing linear forward, eager dequant")
@@ -1555,6 +1892,7 @@ def bench_dequant_shape(shape_label, out_features, in_features, iters, warmup, p
 def bench_dequant_variants(shape_label, out_features, in_features, plain_results, selected_dtypes, selected_variants, iters, warmup, config_timeout=300):
     # svd and hadamard on top of the base dtypes: the quantize-time, size and error cost of
     # each option, benched through the production dequantizer path at one layer shape
+    from sdnq.utils import get_sdnq_params
     variant_configs = [(variant_id, cfg) for variant_id, cfg in dequant_variant_configs if variant_id in selected_variants]
     dtype_configs = [(dtype_id, label, cfg) for dtype_id, label, cfg in dequant_dtype_configs if dtype_id in dequant_variant_dtypes and (selected_dtypes is None or dtype_id in selected_dtypes)]
     if not variant_configs or not dtype_configs:
@@ -1610,11 +1948,7 @@ def bench_dequant_variants(shape_label, out_features, in_features, plain_results
                 continue
 
             def deq_fn(current=layer):
-                return current.sdnq_dequantizer(
-                    current.weight, current.scale,
-                    zero_point=getattr(current, "zero_point", None),
-                    svd_up=getattr(current, "svd_up", None), svd_down=getattr(current, "svd_down", None),
-                )
+                return current.sdnq_dequantizer(**get_sdnq_params(current))
 
             def fwd_fn(current=layer):
                 return current(x)
@@ -1670,7 +2004,12 @@ def bench_float_mm_alternatives(shape_label, out_features, in_features, plain_re
     panel = Panel(table, title=f"float weights, explicit MatMul type: {shape_label} {dtype_label()}", subtitle="[dim]quantized matmul with the MatMul type set explicitly; dequant path and enabled rows repeated dimmed; vs dequant above x1.00 = faster than the dequant-path forward[/dim]", box=ROUNDED_BOX, expand=False)
 
     results = {}
-    runs = [(dtype_id, label, cfg, mm_dtype) for dtype_id, label, cfg in dtype_configs for mm_dtype in float_mm_alternative_dtypes]
+    # the accum variant repeats the float16 mm with the triton fp16-accum globals flipped
+    # in-process; the env var is not a dropdown value, so its rows never enter candidacy
+    mm_variants = [(mm_dtype, False) for mm_dtype in float_mm_alternative_dtypes]
+    if triton_mm_supports_fp16_accum() and "float16" in float_mm_alternative_dtypes:
+        mm_variants.append(("float16", True))
+    runs = [(dtype_id, label, cfg, mm_dtype, accum) for dtype_id, label, cfg in dtype_configs for mm_dtype, accum in mm_variants]
     progress, task = live_progress()
     with Live(Group(panel, progress), console=console, refresh_per_second=4) as live:
         weight = make_source_weight(out_features, in_features)
@@ -1679,8 +2018,8 @@ def bench_float_mm_alternatives(shape_label, out_features, in_features, plain_re
         x = torch.randn(dequant_forward_tokens, in_features, device=torch_device, dtype=bench_dtype, generator=generator)
         ref_out = fp32_linear_reference(x, weight_fp32)
         added_plain = set()
-        for index, (dtype_id, label, cfg, mm_dtype) in enumerate(runs, start=1):
-            row_label = f"{label} + {mm_dtype} mm"
+        for index, (dtype_id, label, cfg, mm_dtype, accum) in enumerate(runs, start=1):
+            row_label = f"{label} + {mm_dtype} mm" + (", fp16 accum" if accum else "")
             def phase(step, current_label=row_label, current_index=index):
                 progress.update(task, description=f"float mm {current_index}/{len(runs)}  {current_label}: {step}")
             plain = plain_results.get(dtype_id) or {}
@@ -1693,8 +2032,8 @@ def bench_float_mm_alternatives(shape_label, out_features, in_features, plain_re
                     table.add_row(f"[dim]{label} + enabled ({plain.get('mm_dtype')})[/dim]", "-", f"[dim]{plain['mm_ms']:8.3f} ms[/dim]", f"[dim]{plain['mm_err']:.5f}[/dim]" if plain.get("mm_err") else "-", f"[dim]{speedup_cell(fwd_ms, plain['mm_ms'])}[/dim]" if fwd_ms else "-")
                 elif plain.get("mm_error"):
                     table.add_row(f"[dim]{label} + enabled ({plain.get('mm_dtype') or 'float8_e4m3fn'})[/dim]", "-", failure_text(RuntimeError(plain["mm_error"])), "-", "-")
-            entry = dict(quant_s=None, mm_ms=None, mm_err=None, mm_dtype=None)
-            results[f"{dtype_id}+{mm_dtype}"] = entry
+            entry = dict(quant_s=None, mm_ms=None, mm_err=None, mm_dtype=None, fp16_accum=accum)
+            results[f"{dtype_id}+{mm_dtype}" + ("+accum" if accum else "")] = entry
             progress.reset(task)
             phase("quantizing")
             try:
@@ -1705,7 +2044,10 @@ def bench_float_mm_alternatives(shape_label, out_features, in_features, plain_re
                 table.add_row(row_label, "-", failure_text(e), "-", "-")
                 continue
 
-            def mm_fn(current=layer):
+            def mm_fn(current=layer, use_accum=accum):
+                if use_accum:
+                    with triton_mm_fp16_accum():
+                        return current(x)
                 return current(x)
 
             try:
@@ -1745,10 +2087,10 @@ def bench_float_mm_alternatives(shape_label, out_features, in_features, plain_re
 # never defined and the row needs SDNQ_USE_TRITON_MM=0.
 
 mm_swap_targets = [
-    ("modules.sdnq.layers.linear.linear_int8", "int_scaled_mm_func"),
-    ("modules.sdnq.layers.linear.linear_uint8", "int_scaled_mm_func"),
-    ("modules.sdnq.layers.linear.linear_fp16", "fp_scaled_mm_func"),
-    ("modules.sdnq.layers.linear.linear_fp8", "fp8_scaled_mm_func"),
+    ("sdnq.layers.linear.linear_int8", "int_scaled_mm_func"),
+    ("sdnq.layers.linear.linear_uint8", "int_scaled_mm_func"),
+    ("sdnq.layers.linear.linear_fp16", "fp_scaled_mm_func"),
+    ("sdnq.layers.linear.linear_fp8", "fp8_scaled_mm_func"),
 ]
 
 
@@ -1765,7 +2107,7 @@ def mm_backend_bindings():
         if func is not None:
             bound[(module_path, attr)] = func
     try:
-        from modules.sdnq.kernels.triton_scaled_mm import sdnq_scaled_mm
+        from sdnq.kernels.triton_scaled_mm import sdnq_scaled_mm
     except Exception as e:
         return {}, {"triton": f"triton scaled mm unavailable: {error_summary(e, 120)}"}
 
@@ -1895,18 +2237,24 @@ def bench_mm_backends(shape_label, out_features, in_features, selected_dtypes, b
 def resolved_group_label(layer, in_features):
     # infer the group size sdnq actually used from the stored scale shape: grouped scales are
     # [out, groups, 1], row-wise scales collapse the group axis
-    scale = getattr(layer, "scale", None)
-    if scale is None:
+    sdnq_dequantizer = getattr(layer, "sdnq_dequantizer", None)
+    if sdnq_dequantizer is None:
         return "-"
-    if scale.ndim >= 3 and scale.shape[1] > 1:
-        return f"g{in_features // scale.shape[1]}"
-    return "row"
+    group_size = getattr(sdnq_dequantizer, "group_size", None)
+    if group_size > 0:
+        return f"g{group_size}"
+    if group_size == -1:
+        return "row"
+    if group_size == -2:
+        return "tensor"
+    return group_size
 
 
-def bench_group_sizes(shape_label, out_features, in_features, plain_results, selected_dtypes, iters, warmup, config_timeout=300):
+def bench_group_sizes(shape_label, out_features, in_features, plain_results, selected_dtypes, iters, warmup, config_timeout=300): # pylint: disable=unused-argument
     # the Group size setting: 0 = auto, -1 = row-wise, explicit values snap to a divisor of
     # in_features; grouping forces a per-forward re-quantize when quantized matmul is on, so
     # the mm cells price that cost alongside the accuracy gain
+    from sdnq.utils import get_sdnq_params
     dtype_configs = [(dtype_id, label, cfg) for dtype_id, label, cfg in dequant_dtype_configs if dtype_id in group_sweep_dtypes and (selected_dtypes is None or dtype_id in selected_dtypes)]
     if not dtype_configs:
         return {}
@@ -1955,11 +2303,7 @@ def bench_group_sizes(shape_label, out_features, in_features, plain_results, sel
             try:
                 phase("timing dequant and forward")
                 with time_limit(config_timeout, row_label):
-                    deq_out = layer.sdnq_dequantizer(
-                        layer.weight, layer.scale,
-                        zero_point=getattr(layer, "zero_point", None),
-                        svd_up=getattr(layer, "svd_up", None), svd_down=getattr(layer, "svd_down", None),
-                    ).to(torch.float32)
+                    deq_out = layer.sdnq_dequantizer(**get_sdnq_params(layer)).to(torch.float32)
                     fwd_fn()
                     torch_device_module.synchronize()
                 entry["weight_err"] = rel_err(deq_out, weight_fp32)
@@ -2008,6 +2352,7 @@ def bench_group_sizes(shape_label, out_features, in_features, plain_results, sel
 def bench_svd_ranks(shape_label, out_features, in_features, plain_results, selected_dtypes, iters, warmup, config_timeout=300):
     # the SVD rank size setting: rank drives both outlier absorption and the rank x (in + out)
     # fp16 size overhead; plain no-svd rows repeated dimmed for comparison
+    from sdnq.utils import get_sdnq_params
     dtype_configs = [(dtype_id, label, cfg) for dtype_id, label, cfg in dequant_dtype_configs if dtype_id in svd_rank_sweep_dtypes and (selected_dtypes is None or dtype_id in selected_dtypes)]
     if not dtype_configs:
         return {}
@@ -2051,11 +2396,7 @@ def bench_svd_ranks(shape_label, out_features, in_features, plain_results, selec
                     return current(x)
                 phase("timing dequant and forward")
                 with time_limit(config_timeout, row_label):
-                    deq_out = layer.sdnq_dequantizer(
-                        layer.weight, layer.scale,
-                        zero_point=getattr(layer, "zero_point", None),
-                        svd_up=getattr(layer, "svd_up", None), svd_down=getattr(layer, "svd_down", None),
-                    ).to(torch.float32)
+                    deq_out = layer.sdnq_dequantizer(**get_sdnq_params(layer)).to(torch.float32)
                     fwd_fn()
                     torch_device_module.synchronize()
                 entry["weight_err"] = rel_err(deq_out, weight_fp32)
@@ -2080,6 +2421,7 @@ def bench_svd_ranks(shape_label, out_features, in_features, plain_results, selec
 def bench_hadamard_groups(shape_label, out_features, in_features, plain_results, selected_dtypes, iters, warmup, config_timeout=300):
     # the weight-side Hadamard group size setting, swept on int8 where rotation measured the
     # largest gain; unlike the attention slider it is not clamped to head dim
+    from sdnq.utils import get_sdnq_params
     if selected_dtypes is not None and "int8" not in selected_dtypes:
         return {}
 
@@ -2118,11 +2460,7 @@ def bench_hadamard_groups(shape_label, out_features, in_features, plain_results,
                     return current(x)
                 phase("timing dequant and forward")
                 with time_limit(config_timeout, row_label):
-                    deq_out = layer.sdnq_dequantizer(
-                        layer.weight, layer.scale,
-                        zero_point=getattr(layer, "zero_point", None),
-                        svd_up=getattr(layer, "svd_up", None), svd_down=getattr(layer, "svd_down", None),
-                    ).to(torch.float32)
+                    deq_out = layer.sdnq_dequantizer(**get_sdnq_params(layer)).to(torch.float32)
                     fwd_fn()
                     torch_device_module.synchronize()
                 entry["weight_err"] = rel_err(deq_out, weight_fp32)
@@ -2148,6 +2486,7 @@ def bench_quant_toggles(shape_label, out_features, in_features, plain_results, s
     # remaining checkbox-level settings: Dequantize using full precision off (scales kept in
     # the model dtype instead of fp32), Dynamic quantization (per-layer dtype escalation until
     # the loss threshold passes), and Quantize using GPU (quantization wall time on cpu)
+    from sdnq.utils import get_sdnq_params
     fp32_dtypes = [(dtype_id, label, cfg) for dtype_id, label, cfg in dequant_dtype_configs if dtype_id in toggle_dtypes and (selected_dtypes is None or dtype_id in selected_dtypes)]
     results = dict(fp32_off={}, dynamic={}, cpu_quant_s=None, gpu_quant_s=None)
 
@@ -2183,11 +2522,7 @@ def bench_quant_toggles(shape_label, out_features, in_features, plain_results, s
                     return current(x)
                 phase("timing dequant and forward")
                 with time_limit(config_timeout, row_label):
-                    deq_out = layer.sdnq_dequantizer(
-                        layer.weight, layer.scale,
-                        zero_point=getattr(layer, "zero_point", None),
-                        svd_up=getattr(layer, "svd_up", None), svd_down=getattr(layer, "svd_down", None),
-                    ).to(torch.float32)
+                    deq_out = layer.sdnq_dequantizer(**get_sdnq_params(layer)).to(torch.float32)
                     fwd_fn()
                     torch_device_module.synchronize()
                 entry["weight_err"] = rel_err(deq_out, weight_fp32)
@@ -2223,12 +2558,7 @@ def bench_quant_toggles(shape_label, out_features, in_features, plain_results, s
                 layer, entry["quant_s"] = make_quantized_linear(weight, requested, use_dynamic_quantization=True)
                 entry["chosen"] = layer.sdnq_dequantizer.weights_dtype
                 entry["size_bytes"] = layer_storage_bytes(layer)
-                deq_out = layer.sdnq_dequantizer(
-                    layer.weight, layer.scale,
-                    zero_point=getattr(layer, "zero_point", None),
-                    svd_up=getattr(layer, "svd_up", None), svd_down=getattr(layer, "svd_down", None),
-                    skip_compile=True,
-                ).to(torch.float32)
+                deq_out = layer.sdnq_dequantizer(**get_sdnq_params(layer), skip_compile=True).to(torch.float32)
                 entry["weight_err"] = rel_err(deq_out, weight_fp32)
                 del deq_out, layer
                 chosen_cell = entry["chosen"] if entry["chosen"] == requested else f"[yellow]{entry['chosen']}[/yellow]"
@@ -2275,8 +2605,8 @@ def fp32_conv_reference(x, weight_fp32, padding):
 
 
 def make_quantized_conv(weight, weights_dtype, use_quantized_matmul=False):
-    from modules.sdnq import SDNQConfig
-    from modules.sdnq.quantizer import sdnq_quantize_layer
+    from sdnq import SDNQConfig
+    from sdnq.quantizer import sdnq_quantize_layer
     out_channels, in_channels, kh, kw = weight.shape
     conv = torch.nn.Conv2d(in_channels, out_channels, (kh, kw), padding=(kh // 2, kw // 2), bias=False, device=torch_device, dtype=bench_dtype)
     with torch.no_grad():
@@ -2295,6 +2625,7 @@ def make_quantized_conv(weight, weights_dtype, use_quantized_matmul=False):
 def bench_conv_section(iters, warmup, config_timeout=300):
     # the Quantize convolutional layers and Use quantized MatMul with conv settings, measured
     # on real Conv2d layers; dit models have no convs, this is for unet and vae model classes
+    from sdnq.utils import get_sdnq_params
     all_results = {}
     for shape_label, out_channels, in_channels, kernel, px in conv_shapes:
         table = Table(box=box.SIMPLE_HEAVY)
@@ -2334,12 +2665,7 @@ def bench_conv_section(iters, warmup, config_timeout=300):
                         phase("quantizing")
                         layer, entry["quant_s"] = make_quantized_conv(weight, use_quantized_matmul=use_mm, **weights_cfg)
                         entry["size_bytes"] = layer_storage_bytes(layer)
-                        deq_out = layer.sdnq_dequantizer(
-                            layer.weight, layer.scale,
-                            zero_point=getattr(layer, "zero_point", None),
-                            svd_up=getattr(layer, "svd_up", None), svd_down=getattr(layer, "svd_down", None),
-                            skip_quantized_matmul=use_mm, skip_compile=True,
-                        ).to(torch.float32)
+                        deq_out = layer.sdnq_dequantizer(**get_sdnq_params(layer), skip_quantized_matmul=use_mm, skip_compile=True).to(torch.float32)
                         entry["weight_err"] = rel_err(deq_out, weight_fp32)
                         weight_err_cell = err_cell(entry["weight_err"])
                         del deq_out
@@ -2378,17 +2704,24 @@ def block_label(weights_cfg, use_mm, attention_spec):
     return f"{weights_part} + {attention_spec}"
 
 
-def bench_block_section(iters, warmup, config_timeout=300, selected=None):
+def bench_block_section(iters, warmup, config_timeout=None, selected=None, geometries=None):
     global block_geometry # pylint: disable=global-statement
     all_results = {}
     for family, geometry in block_geometries.items():
+        if geometries is not None and family not in geometries:
+            continue
         block_geometry = geometry
-        results = bench_block_geometry(iters, warmup, config_timeout=config_timeout, selected=selected)
+        geometry_iters = geometry.get("iters", iters)
+        geometry_warmup = geometry.get("warmup", warmup)
+        geometry_timeout = resolve_timeout(config_timeout, geometry.get("config_timeout"))
+        results = bench_block_geometry(geometry_iters, geometry_warmup, config_timeout=geometry_timeout, selected=selected)
         all_results[family] = results
-        report.setdefault("blocks", {})[family] = dict(geometry=dict(geometry), results=results)
-    # the first family also lands at the flat block key, which replays and the buyback
+        report.setdefault("blocks", {})[family] = dict(geometry=dict(geometry), results=results, split=None)
+    if not all_results:
+        return {}
+    # the first family run also lands at the flat block key, which replays and the buyback
     # veto fall back to when no family matches the reference shape
-    primary = next(iter(block_geometries))
+    primary = next(iter(all_results))
     report["block"] = report["blocks"][primary]
     return all_results.get(primary, {})
 
@@ -2398,10 +2731,16 @@ def bench_block_geometry(iters, warmup, config_timeout=300, selected=None):
     # component speedups and errors do not compose multiplicatively
     configs = [c for c in block_configs if selected is None or c[0] in selected]
     sage_missing = {"sage": sage_attention() is None, "sage fp16 accum": sage_attention_fp16_accum() is None}
-    skipped = [config_id for config_id, _w, _mm, spec in configs if sage_missing.get(spec, False)]
+    accum_missing = not atten_supports_fp16_accum()
+    def spec_unavailable(spec):
+        if sage_missing.get(spec, False):
+            return True
+        spec_kwargs = block_attention_specs.get(spec)
+        return accum_missing and isinstance(spec_kwargs, dict) and bool(spec_kwargs.get("use_fp16_accum"))
+    skipped = [config_id for config_id, _w, _mm, spec in configs if spec_unavailable(spec)]
     if skipped:
         configs = [c for c in configs if c[0] not in skipped]
-        emit(f"[dim]block: skipping {', '.join(skipped)}, sageattention (or this accumulation mode) is unavailable here[/dim]")
+        emit(f"[dim]block: skipping {', '.join(skipped)}, sageattention or the sdnq accumulation kwarg is unavailable here[/dim]")
     if not configs:
         return {}
     hidden, heads, mlp_dim, tokens = block_geometry["hidden"], block_geometry["heads"], block_geometry["mlp_dim"], block_geometry["tokens"]
@@ -2414,7 +2753,7 @@ def bench_block_geometry(iters, warmup, config_timeout=300, selected=None):
     table.add_column("out err", justify="right")
     table.add_column("max tok err", justify="right")
     table.add_column("err x4 blocks", justify="right")
-    panel = Panel(table, title=f"combined block: hidden={hidden} heads={heads} mlp={mlp_dim} tokens={tokens} {dtype_label()}", subtitle="[dim]dit block, fused qkv + gelu mlp with residuals; err vs an fp32 reference block, max tok = worst single token, x4 = four stacked blocks[/dim]", box=ROUNDED_BOX, expand=False)
+    panel = Panel(table, title=f"combined block: hidden={hidden} heads={heads} mlp={mlp_dim} tokens={tokens} {dtype_label()}", subtitle="[dim]dit block, fused qkv attention + mlp with residuals; err vs an fp32 reference block, max tok = worst single token, x4 = four stacked blocks[/dim]", box=ROUNDED_BOX, expand=False)
 
     def run_depth(block, x0, depth):
         h = x0
@@ -2430,7 +2769,7 @@ def bench_block_geometry(iters, warmup, config_timeout=300, selected=None):
         master = make_block_master()
         generator = torch.Generator(device=torch_device).manual_seed(7)
         x = torch.randn(1, tokens, hidden, device=torch_device, dtype=bench_dtype, generator=generator)
-        ref_block = BenchBlock(hidden, heads, mlp_dim, device=torch_device, dtype=torch.float32)
+        ref_block = build_block_module(dtype=torch.float32)
         ref_block.load_state_dict(master)
         ref_block.eval()
         def ref_attention(q, k, v):
@@ -2477,6 +2816,15 @@ def bench_block_geometry(iters, warmup, config_timeout=300, selected=None):
                 phase("measuring depth-4 error")
                 with torch.no_grad():
                     entry["err4"] = rel_err(run_depth(block, x, 4), ref_out4)
+                phase("timing identity-attention variant")
+                real_attention_fn = block.attention_fn
+                def identity_attention_fn(q, k, v): # pylint: disable=unused-argument # same shapes and permutes, zero attention flops
+                    return v
+                block.attention_fn = identity_attention_fn
+                try:
+                    entry["identity_ms"], entry["identity_ms_sigma"] = bench_stats(fn, warmup, iters, on_phase=phase)
+                finally:
+                    block.attention_fn = real_attention_fn
                 del block, out
                 if base_ms is None:
                     base_ms = entry["ms"]
@@ -2501,14 +2849,80 @@ def bench_block_geometry(iters, warmup, config_timeout=300, selected=None):
     weights_mode = str(getattr(shared.opts, "sdnq_quantize_weights_mode", ""))
     current_id = None
     if weights_mode == "int8" and getattr(shared.opts, "sdnq_quantize_matmul_mode", "disabled") != "disabled":
-        current_id = "int8-mm-atten" if "SDNQ attention" in shared.opts.sdp_overrides else "int8-mm"
+        current_id = "int8-mm-atten" if "SDNQ attention" in shared.opts.cross_attention_optimization else "int8-mm"
     if current_id and results.get(current_id, {}).get("ms"):
         notes.append(f"current config runs the {results[current_id]['label']} row for int8-quantized models")
     if any(entry.get("ms") for config_id, entry in results.items() if config_id.endswith("sagefp16")):
-        notes.append("sage fp16 accum: benchmark-only, no sdnext setting reaches it (sage pins fp32 accum on sm86)")
+        notes.append("sage fp16 accum: benchmark-only for sage (sdnext pins its fp32 accum); the equivalent sdnq mode is the FP16 Accumulation checkbox with pv matmul disabled, same overflow tail")
     if notes:
         emit(Panel("\n".join(notes), title="block notes", box=ROUNDED_BOX))
     return results
+
+
+def emit_block_splits():
+    # instrument B reads the attention tables, so the split renders once both sections are in
+    for family, data in (report.get("blocks") or {}).items():
+        data["split"] = block_split_table(family, data["geometry"], data["results"])
+
+
+def block_split_table(family, geometry, results):
+    # compute split per config from two independent instruments: A subtracts the identity-
+    # attention variant timed inside the block, B reads the standalone attention table at the
+    # same geometry from this run; a speedup ceiling is only stated where the two agree
+    head_dim = geometry.get("head_dim") or geometry["hidden"] // geometry["heads"]
+    expected_geometry = f"batch=1 heads={geometry['heads']} tokens={geometry['tokens']} head_dim={head_dim}"
+    attention_preset = None
+    for preset_name, data in (report.get("attention") or {}).items():
+        if data.get("geometry") == expected_geometry and not shape_presets.get(preset_name, {}).get("mask_fn"):
+            attention_preset = preset_name
+            break
+    attention_results = (report.get("attention") or {}).get(attention_preset, {}).get("results", {}) if attention_preset else {}
+    spec_by_config = {config_id: spec for config_id, _w, _mm, spec in block_configs}
+    budgets = (0.5, 0.3, 0.15)
+
+    table = Table(box=box.SIMPLE_HEAVY)
+    table.add_column("config")
+    table.add_column("block ms", justify="right")
+    table.add_column("rest ms", justify="right")
+    table.add_column("attn A", justify="right")
+    table.add_column("attn B", justify="right")
+    table.add_column("agree", justify="right")
+    for budget in budgets:
+        table.add_column(f"ceil@{int(budget * 100)}%", justify="right")
+
+    split = {}
+    for config_id, entry in results.items():
+        ms, identity_ms = entry.get("ms"), entry.get("identity_ms")
+        if not ms or not identity_ms:
+            continue
+        attn_a = ms - identity_ms
+        if attn_a <= 0:
+            continue
+        attention_id = block_spec_attention_ids.get(spec_by_config.get(config_id))
+        attention_entry = attention_results.get(attention_id) or {}
+        attn_b = attention_entry.get("ms")
+        agree = None
+        if attn_b:
+            # subtraction amplifies the relative sigma of instrument A by ms/attn_a
+            sigma_a = (row_sigma(entry) or 0.0) * (ms / attn_a)
+            sigma_b = row_sigma(attention_entry, "ms") or 0.0
+            threshold = max(verdict_z * math.sqrt(sigma_a * sigma_a + sigma_b * sigma_b), run_drift_sigma(), split_instrument_offset)
+            agree = abs(math.log(attn_a / attn_b)) <= threshold
+        ceilings = {budget: ms / (budget * attn_a + identity_ms) for budget in budgets} if agree else None
+        split[config_id] = dict(ms=ms, rest_ms=identity_ms, attn_a_ms=attn_a, attn_b_ms=attn_b, agree=agree, ceilings=ceilings)
+        agree_cell = "-" if agree is None else ("yes" if agree else "[yellow]no[/yellow]")
+        ceiling_cells = [f"{ceilings[budget]:.2f}x" if ceilings else "-" for budget in budgets]
+        table.add_row(entry["label"], f"{ms:8.3f} ms", f"{identity_ms:8.3f} ms", f"{attn_a:8.3f} ms", f"{attn_b:8.3f} ms" if attn_b else "-", agree_cell, *ceiling_cells)
+
+    if split:
+        subtitle = "[dim]rest = identity-attention variant; A = block minus rest, B = standalone attention table"
+        subtitle += f" ({attention_preset})" if attention_preset else " (no matching attention preset this run)"
+        subtitle += "; ceilings are per-block upper bounds at the given kv budget, generation adds te/vae/projections[/dim]"
+        emit(Panel(table, title=f"compute split: {family}", subtitle=subtitle, box=ROUNDED_BOX, expand=False))
+        disagreements = [config_id for config_id, row in split.items() if row["agree"] is False]
+        if disagreements:
+            emit(f"[yellow]split instruments disagree on {', '.join(disagreements)}; ceilings withheld there, treat the split with suspicion[/yellow]")
+    return split
 
 
 def measured(results, config_id):
@@ -2519,12 +2933,67 @@ def measured(results, config_id):
 
 def best_config(results):
     # lowest error among rows within 5% of the fastest sdnq time
-    candidates = [(config_id, entry["ms"], entry["err"]) for config_id, entry in results.items() if entry.get("ms") is not None and config_id not in external_config_ids]
+    candidates = [(config_id, entry["ms"], entry["err"]) for config_id, entry in results.items() if entry.get("ms") is not None and config_id not in external_config_ids and config_id not in sparse_config_ids and config_id not in unsafe_config_ids]
     if not candidates:
         return None
     fastest = min(ms for _config_id, ms, _err in candidates)
     near_fastest = [(config_id, ms, err) for config_id, ms, err in candidates if ms <= fastest * 1.05]
     return min(near_fastest, key=lambda item: item[2])[0]
+
+
+def config_settings(kwargs):
+    # ui settings tuple a bench config corresponds to; None for the external baselines
+    # and the unquantized row, which are not reachable states of the attention dropdowns
+    if not kwargs or not kwargs.get("do_quantize", True):
+        return None
+    matmul = kwargs.get("matmul_dtype", "auto")
+    pv = kwargs.get("pv_matmul_dtype", "auto")
+    return {
+        "matmul": "enabled" if matmul == "auto" else matmul,
+        "pv": "disabled" if pv == "auto" else pv,
+        "smooth": bool(kwargs.get("smooth_k", False)),
+        "hadamard": bool(kwargs.get("use_hadamard", False)),
+        "accum": bool(kwargs.get("use_fp16_accum", False)),
+    }
+
+
+def select_attention_config(results):
+    # the attention settings jointly pick one kernel config, so they are judged as one:
+    # rank the measured quantized rows by the same rule as the per-shape star instead of
+    # testing each setting alone against int8, which can assemble a settings tuple no
+    # row ever measured. rows breaching the incremental error cap vs int8 are held out
+    # of the ranking but kept for citation
+    int8_err_ref = measured(results, "int8")[1]
+    pool, capped = [], []
+    for config_id, label, kwargs in bench_configs:
+        settings = config_settings(kwargs)
+        if settings is None or config_id in sparse_config_ids: # a sparse row shares a settings tuple with its dense row but is a stage over it, not a setting
+            continue
+        if settings["accum"] and settings["pv"] == "disabled":
+            continue # the unsafe accumulation combo is never a candidate; the accum row cites it directly
+        ms, err = measured(results, config_id)
+        if ms is None:
+            continue
+        entry = dict(config_id=config_id, label=label.removeprefix("sdnq "), ms=ms, err=err, settings=settings)
+        if err and int8_err_ref and err > int8_err_ref * recommend_error_cap:
+            capped.append(entry)
+        else:
+            pool.append(entry)
+    if not pool:
+        return None, pool, capped
+    fastest = min(entry["ms"] for entry in pool)
+    window = [entry for entry in pool if entry["ms"] <= fastest * 1.05]
+    chosen = min(window, key=lambda entry: entry["err"] if entry["err"] is not None else float("inf"))
+    return chosen, pool, capped
+
+
+def best_in_subset(entries):
+    # the star rule inside one setting's subset, for citing its strongest variant
+    if not entries:
+        return None
+    fastest = min(entry["ms"] for entry in entries)
+    window = [entry for entry in entries if entry["ms"] <= fastest * 1.05]
+    return min(window, key=lambda entry: entry["err"] if entry["err"] is not None else float("inf"))
 
 
 def build_recommendations(all_results, fp8_result, prep_status, block_results=None, block_variants=None):
@@ -2552,34 +3021,35 @@ def build_recommendations(all_results, fp8_result, prep_status, block_results=No
         return str(getattr(shared.opts, key))
 
     rows = []
-    # verdicts are computed before any row is built: the smooth k and hadamard buybacks
-    # feed a composition check on the qk verdict, since toggles that pass individually
-    # can still lose to unquantized as a stack. compare against the unquantized sdnq row:
-    # quantization has to pay for its own prep and clear the shared speed margin, at this
-    # run's own measured noise level; too close to call keeps the current setting
-    qk_sigma = pair_sigma(results.get("int8") or {}, "ms", results.get("noquant") or {}, "ms")
-    qk_test = speed_verdict(int8_ms, noquant_ms, sigma=qk_sigma)
-    use_quantized = qk_test == "faster"
-    qk_inconclusive = qk_test == "inconclusive"
-    if int8_ms and noquant_ms:
-        if use_quantized:
-            quant_reason = f"int8 qk measured x{noquant_ms / int8_ms:.2f} vs unquantized sdnq attention"
-            if int8_err and noquant_err:
-                quant_reason += f", error {int8_err:.5f} vs {noquant_err:.5f}; smooth k and hadamard below buy error back"
-        elif qk_inconclusive:
-            quant_reason = f"int8 qk measured x{noquant_ms / int8_ms:.2f} vs unquantized sdnq attention, too close to the x{1 / recommend_speed_margin:.2f} margin to call at this run's noise (ratio sigma {qk_sigma:.1%}); keeping the current setting"
-        elif int8_ms < noquant_ms:
-            quant_reason = f"int8 qk measured only x{noquant_ms / int8_ms:.2f} vs unquantized sdnq attention, under the x{1 / recommend_speed_margin:.2f} margin the verdict requires"
-            if int8_err and noquant_err:
-                quant_reason += f"; unquantized keeps error {noquant_err:.5f} vs {int8_err:.5f}"
+    # the settings below jointly pick one kernel config, so the verdict is joint: select
+    # the best measured quantized row (star rule with the error cap), then gate that one
+    # config against the unquantized sdnq row: quantization has to pay for its own prep
+    # and clear the shared speed margin, at this run's own measured noise level and at a
+    # z adjusted for having selected the best of the pool; too close to call keeps the
+    # current settings
+    chosen, pool, capped = select_attention_config(results)
+    gate = None
+    quant_reason = "no quantized attention config ran at this shape"
+    if chosen is not None and noquant_ms:
+        gate_sigma = pair_sigma(results.get(chosen["config_id"]) or {}, "ms", results.get("noquant") or {}, "ms")
+        gate = speed_verdict(chosen["ms"], noquant_ms, sigma=gate_sigma, z=sidak_z_for(len(pool)))
+        if gate == "faster":
+            quant_reason = f"{chosen['label']} measured x{noquant_ms / chosen['ms']:.2f} vs unquantized sdnq attention"
+            if chosen["err"] and noquant_err:
+                quant_reason += f", error {chosen['err']:.5f} vs {noquant_err:.5f}"
+        elif gate == "inconclusive":
+            quant_reason = f"best quantized config ({chosen['label']}) measured x{noquant_ms / chosen['ms']:.2f} vs unquantized sdnq attention, too close to the x{1 / recommend_speed_margin:.2f} margin to call at this run's noise (ratio sigma {gate_sigma:.1%}); keeping the current setting"
+        elif chosen["ms"] < noquant_ms:
+            quant_reason = f"best quantized config ({chosen['label']}) measured only x{noquant_ms / chosen['ms']:.2f} vs unquantized sdnq attention, under the x{1 / recommend_speed_margin:.2f} margin the verdict requires"
+            if chosen["err"] and noquant_err:
+                quant_reason += f"; unquantized keeps error {noquant_err:.5f} vs {chosen['err']:.5f}"
         else:
-            quant_reason = f"unquantized sdnq measured x{int8_ms / noquant_ms:.2f} vs int8 qk with lower error; quantization prep outweighs the kernel gain on this gpu"
-    elif int8_ms and base_ms:
-        use_quantized = base_ms / int8_ms >= 1.10
-        quant_reason = f"int8 qk measured x{base_ms / int8_ms:.2f} vs torch sdpa; unquantized sdnq row unavailable"
-    else:
-        use_quantized = False
-        quant_reason = "int8 qk failed to run"
+            quant_reason = f"unquantized sdnq measured x{chosen['ms'] / noquant_ms:.2f} vs the best quantized config ({chosen['label']}) with lower error; quantization prep outweighs the kernel gain on this gpu"
+    elif chosen is not None and base_ms:
+        gate = "faster" if base_ms / chosen["ms"] >= 1.10 else "not_faster"
+        quant_reason = f"{chosen['label']} measured x{base_ms / chosen['ms']:.2f} vs torch sdpa; unquantized sdnq row unavailable"
+    use_quantized = gate == "faster"
+    qk_inconclusive = gate == "inconclusive"
 
     # buyback costs are judged at the block geometry matching the reference family when
     # one was measured, so a krea2 verdict uses the krea2-width block
@@ -2623,127 +3093,134 @@ def build_recommendations(all_results, fp8_result, prep_status, block_results=No
         hadamard_rec = hadamard_gain >= 1.3 and hadamard_cost <= 0.15
         hadamard_reason = f"int8 error x{hadamard_gain:.1f} lower for {hadamard_cost_note}; hangs torch compile on non pow2 head dims (SD 1.5)"
 
-    # composition check: the toggles recommended above must still beat unquantized as a
-    # stack; when the exact stack was not measured, predict it additively from the single
-    # toggle deltas (measured cross-vendor: additive to ~2% median with a +2% skew, so the
-    # prediction carries that correction plus a model sigma alongside the measurement noise)
-    additive_model_skew = 1.02
-    additive_model_sigma = 0.028
+    # rows decompose the one selected config; each reason cites the measured row that
+    # isolates its own setting where one was benchmarked
+    by_settings = {}
+    for entry in pool + capped:
+        s = entry["settings"]
+        by_settings[(s["matmul"], s["pv"], s["smooth"], s["hadamard"], s["accum"])] = entry
 
-    def stack_estimate(qk_ms, toggles):
-        deltas, measured_row = 0.0, results.get({(True, True): "smooth_hadamard", (True, False): "smooth", (False, True): "hadamard", (False, False): "int8"}[toggles]) or {}
-        if measured_row.get("ms"):
-            return measured_row["ms"], row_sigma(measured_row, "ms"), False
-        for on, toggle_id in ((toggles[0], "smooth"), (toggles[1], "hadamard")):
-            toggle_ms, _err = measured(results, toggle_id)
-            if on and toggle_ms and int8_ms:
-                deltas += toggle_ms - int8_ms
-        sigma = row_sigma(results.get("int8") or {}, "ms")
-        sigma = math.sqrt((sigma or 0.0) ** 2 + additive_model_sigma ** 2)
-        return (qk_ms + deltas) * additive_model_skew, sigma, True
+    def sibling(entry, **overrides):
+        s = dict(entry["settings"], **overrides)
+        other = by_settings.get((s["matmul"], s["pv"], s["smooth"], s["hadamard"], s["accum"]))
+        return None if other is entry else other
 
-    composition_flip = False
-    if use_quantized and noquant_ms and int8_ms:
-        toggles = (bool(smooth_rec), bool(hadamard_rec))
-        combo_label = {(True, True): "int8 qk + smooth + hadamard", (True, False): "int8 qk + smooth k", (False, True): "int8 qk + hadamard", (False, False): "int8 qk"}[toggles]
-        combo_ms, combo_sigma, estimated = stack_estimate(int8_ms, toggles)
-        combo_sigma = math.sqrt((combo_sigma or 0.0) ** 2 + (row_sigma(results.get("noquant") or {}, "ms") or 0.0) ** 2) or None
-        stack_test = speed_verdict(combo_ms, noquant_ms, sigma=combo_sigma)
-        if combo_ms and stack_test != "faster":
-            use_quantized = False
-            composition_flip = True
-            source = "estimated additively at" if estimated else "measured"
-            if stack_test == "inconclusive":
-                quant_reason = f"the recommended stack ({combo_label}) {source} x{noquant_ms / combo_ms:.2f} vs unquantized sdnq attention, too close to the margin to call; disabled until it clearly wins"
-            else:
-                quant_reason = f"the recommended stack ({combo_label}) {source} x{noquant_ms / combo_ms:.2f} vs unquantized sdnq attention; the error buybacks eat the qk gain on this gpu"
+    def block_buyback_survives(block_config_id):
+        # None when the block section did not measure the pair; False when the toggle
+        # left block output error unchanged, so its kernel-scope buyback is cosmetic here
+        variant_err = (block_rows.get(block_config_id) or {}).get("err")
+        base_block_err = (block_rows.get("int8-mm-atten") or {}).get("err")
+        if not (variant_err and base_block_err):
+            return None
+        return variant_err < base_block_err * 0.98
 
-    # the verdict must not hinge on int8 alone: bare float8 qk can clear the margin on
-    # gpus where int8 falls short, so it gets its own shot before disabling
     fp8qk_ms, fp8qk_err = measured(results, "fp8qk")
-    fp8_rescue = False
-    if not use_quantized and not composition_flip and noquant_ms and fp8qk_ms:
-        fp8_sigma = pair_sigma(results.get("fp8qk") or {}, "ms", results.get("noquant") or {}, "ms")
-        if speed_verdict(fp8qk_ms, noquant_ms, sigma=fp8_sigma) == "faster" and not (fp8qk_err and int8_err and fp8qk_err > int8_err * recommend_error_cap):
-            use_quantized = True
-            fp8_rescue = True
-            qk_inconclusive = False
-            quant_reason = f"float8 qk measured x{noquant_ms / fp8qk_ms:.2f} vs unquantized sdnq attention where the int8 path fell short"
-            if fp8qk_err:
-                quant_reason += f", error {fp8qk_err:.5f}"
-            quant_reason += "; smooth k and hadamard buybacks were only measured on int8"
-
-    qk_choice = "enabled"
-    qk_reason = quant_reason + "; enabled resolves to int8, uint8 remaps to int8"
-    if fp8_rescue:
-        qk_choice = "float8_e4m3fn"
+    if use_quantized:
+        qk_choice = chosen["settings"]["matmul"]
         qk_reason = quant_reason
-    elif fp8qk_ms and int8_ms:
-        qk_compare = f"float8 qk measured x{int8_ms / fp8qk_ms:.2f} vs int8"
-        if fp8qk_err and int8_err:
-            qk_compare += f", error {fp8qk_err:.5f} vs {int8_err:.5f}"
-        if fp8qk_ms < int8_ms * 0.95 and not (fp8qk_err and int8_err and fp8qk_err > int8_err * recommend_error_cap):
-            qk_choice = "float8_e4m3fn"
-            qk_reason = quant_reason + "; " + qk_compare
-        else:
-            qk_reason += f"; {qk_compare}"
-    elif fp8_result["qk"][0]:
-        qk_reason += "; float8 compiles here but was not benchmarked at this shape"
-    if qk_inconclusive:
+        faster_capped = [entry for entry in capped if entry["ms"] < chosen["ms"]]
+        if faster_capped and int8_err:
+            fastest_capped = min(faster_capped, key=lambda entry: entry["ms"])
+            qk_reason += f"; {fastest_capped['label']} is x{chosen['ms'] / fastest_capped['ms']:.2f} faster but multiplies error x{fastest_capped['err'] / int8_err:.1f} over int8"
+        if qk_choice == "enabled":
+            qk_reason += "; enabled resolves to int8, uint8 remaps to int8"
+        if fp8qk_ms and int8_ms and qk_choice != "float8_e4m3fn":
+            qk_reason += f"; float8 qk measured x{int8_ms / fp8qk_ms:.2f} vs int8"
+            if fp8qk_err and int8_err:
+                qk_reason += f", error {fp8qk_err:.5f} vs {int8_err:.5f}"
+        elif fp8_result["qk"][0] and not fp8qk_ms:
+            qk_reason += "; float8 compiles here but was not benchmarked at this shape"
+    elif qk_inconclusive:
         qk_choice = current("sdnq_attention_matmul_type")
         qk_reason = quant_reason
-    elif not use_quantized:
+    else:
         qk_choice = "disabled"
         qk_reason = quant_reason
     rows.append(("MatMul type", current("sdnq_attention_matmul_type"), qk_choice, qk_reason))
 
-    # pv rows were measured on top of int8 qk, so a pv verdict only holds when qk
-    # quantization itself is recommended; note enabled means int8 pv on this dropdown.
-    # each candidate is tested against the margin independently at a sidak-adjusted z:
-    # picking the fastest first and testing it afterwards would bias toward enabling,
-    # since the minimum of several noisy rows sits low by selection
-    pv_candidates = []
-    for pv_dtype, pv_name, pv_id in (("float8_e4m3fn", "fp8", "fp8pv"), ("int8", "int8", "int8pv"), ("float16", "fp16", "fp16pv")):
-        pv_ms, pv_err = measured(results, pv_id)
-        if pv_ms:
-            pv_candidates.append((pv_dtype, pv_name, pv_id, pv_ms, pv_err))
-    if use_quantized and pv_candidates and int8_ms:
-        z_sel = sidak_z.get(len(pv_candidates), sidak_z[4])
-        pv_winners, pv_inconclusive = [], False
-        for pv_dtype, pv_name, pv_id, pv_ms, pv_err in pv_candidates:
-            pv_test = speed_verdict(pv_ms, int8_ms, sigma=pair_sigma(results.get(pv_id) or {}, "ms", results.get("int8") or {}, "ms"), z=z_sel)
-            if pv_test == "faster":
-                pv_winners.append((pv_dtype, pv_name, pv_ms, pv_err))
-            elif pv_test == "inconclusive":
-                pv_inconclusive = True
-        if pv_winners:
-            fastest_pv = min(ms for _d, _n, ms, _e in pv_winners)
-            near_fastest = [c for c in pv_winners if c[2] <= fastest_pv * 1.05]
-            pv_dtype, pv_name, pv_ms, pv_err = min(near_fastest, key=lambda c: c[3] if c[3] is not None else float("inf"))
-            if pv_err and int8_err and pv_err > int8_err * recommend_error_cap:
-                rows.append(("PV MatMul type", current("sdnq_attention_pv_matmul_type"), "disabled", f"{pv_name} pv is x{int8_ms / pv_ms:.2f} faster but multiplies error x{pv_err / int8_err:.1f}; disabled keeps pv unquantized"))
-            else:
-                pv_reason = f"{pv_name} pv measured x{int8_ms / pv_ms:.2f} over int8 qk alone"
-                if pv_err and int8_err:
-                    pv_reason += f", error {pv_err:.5f} vs {int8_err:.5f}"
-                rows.append(("PV MatMul type", current("sdnq_attention_pv_matmul_type"), pv_dtype, pv_reason))
-        elif pv_inconclusive:
-            rows.append(("PV MatMul type", current("sdnq_attention_pv_matmul_type"), current("sdnq_attention_pv_matmul_type"), "the best pv candidate sits within this run's noise of the margin; keeping the current setting"))
+    pv_names = {"int8": "int8", "float16": "fp16", "float8_e4m3fn": "fp8"}
+    if use_quantized:
+        pv_choice = chosen["settings"]["pv"]
+        if pv_choice != "disabled":
+            without = sibling(chosen, pv="disabled")
+            pv_reason = f"{pv_names[pv_choice]} pv rides the selected config"
+            if without:
+                pv_reason = f"{pv_names[pv_choice]} pv measured x{without['ms'] / chosen['ms']:.2f} over the same stack without pv"
+                if chosen["err"] and without["err"]:
+                    pv_reason += f", error {chosen['err']:.5f} vs {without['err']:.5f}"
         else:
-            rows.append(("PV MatMul type", current("sdnq_attention_pv_matmul_type"), "disabled", f"disabled keeps pv unquantized; {' and '.join(name for _d, name, _i, _m, _e in pv_candidates)} pv measured no gain here"))
+            best_pv = best_in_subset([entry for entry in pool + capped if entry["settings"]["pv"] != "disabled"])
+            pv_reason = "disabled keeps pv unquantized"
+            if best_pv is not None:
+                pv_label = f"{pv_names[best_pv['settings']['pv']]} pv ({best_pv['label']})"
+                if best_pv["err"] and int8_err and best_pv["err"] > int8_err * recommend_error_cap:
+                    pv_reason = f"{pv_label} is x{chosen['ms'] / best_pv['ms']:.2f} the speed of the selected config but multiplies error x{best_pv['err'] / int8_err:.1f} over int8; disabled keeps pv unquantized"
+                else:
+                    pv_reason += f"; {best_pv['label']} measured x{chosen['ms'] / best_pv['ms']:.2f} the speed of the selected config"
+                    if best_pv["err"] and chosen["err"]:
+                        pv_reason += f", error {best_pv['err']:.5f} vs {chosen['err']:.5f}"
+        rows.append(("PV MatMul type", current("sdnq_attention_pv_matmul_type"), pv_choice, pv_reason))
+    elif qk_inconclusive:
+        rows.append(("PV MatMul type", current("sdnq_attention_pv_matmul_type"), current("sdnq_attention_pv_matmul_type"), "the qk verdict above is inconclusive; pv follows it"))
     else:
-        if qk_inconclusive and pv_candidates:
-            pv_note = "the qk verdict above is inconclusive; pv follows it"
-        elif not use_quantized and pv_candidates:
-            pv_note = "qk quantization is not recommended above; pv on an unquantized qk path was not measured"
-        else:
-            pv_note = "disabled keeps pv unquantized"
-        rows.append(("PV MatMul type", current("sdnq_attention_pv_matmul_type"), "disabled" if not qk_inconclusive else current("sdnq_attention_pv_matmul_type"), pv_note))
+        rows.append(("PV MatMul type", current("sdnq_attention_pv_matmul_type"), "disabled", "qk quantization is not recommended above; pv on an unquantized qk path was not measured"))
 
-    if smooth_rec is not None:
-        rows.append(("Use Smooth K", current("sdnq_attention_smooth_k"), str(smooth_rec), smooth_reason))
-    if hadamard_rec is not None:
-        rows.append(("Use Hadamard", current("sdnq_attention_use_hadamard"), str(hadamard_rec), hadamard_reason))
+    # the accumulation flag only changes fp16 dots: scaled and overflow-proof on quantized
+    # float16 types, inert on int8 types, and the sage-style unsafe mode on an unquantized
+    # pv. only the scaled combos are candidates; the unsafe one is cited, never recommended
+    accum_key = "sdnq_attention_use_fp16_accum"
+    if atten_supports_fp16_accum():
+        accum_current = current(accum_key) if hasattr(shared.opts, accum_key) else "-"
+        pvaccum_ms, _pvaccum_err = measured(results, "pvaccum")
+        unsafe_note = "with an unquantized pv the flag is the sage-style unsafe accumulation instead (the stress rows demonstrate its overflow)"
+        if pvaccum_ms and int8_ms:
+            unsafe_note += f", measured x{int8_ms / pvaccum_ms:.2f} vs int8 qk"
+        if use_quantized and chosen["settings"]["accum"]:
+            without = sibling(chosen, accum=False)
+            accum_reason = f"part of the selected config ({chosen['label']})"
+            if without:
+                accum_reason = f"scaled fp16 accumulation measured x{without['ms'] / chosen['ms']:.2f} over the same stack without it"
+                if chosen["err"] and without["err"]:
+                    accum_reason += f", error {chosen['err']:.5f} vs {without['err']:.5f}"
+            accum_reason += "; safe here because every fp16 dot in the stack is quantized and pre-scaled"
+            rows.append(("Use FP16 Accumulation", accum_current, "True", accum_reason))
+        elif qk_inconclusive:
+            rows.append(("Use FP16 Accumulation", accum_current, accum_current, "the qk verdict above is inconclusive; the accumulation flag follows it"))
+        else:
+            best_accum = best_in_subset([entry for entry in pool + capped if entry["settings"]["accum"]])
+            if chosen is not None and best_accum is not None:
+                accum_reason = f"the strongest scaled-accum config ({best_accum['label']}) measured x{chosen['ms'] / best_accum['ms']:.2f} the speed of the selected config"
+            else:
+                accum_reason = "no scaled-accum config was measured at this shape"
+            rows.append(("Use FP16 Accumulation", accum_current, "False", f"{accum_reason}; {unsafe_note}"))
+
+    def toggle_row(setting_key, ui_name, on, buyback_reason, subset, block_config_id, caveat=None):
+        # a toggle the selected config carries keeps the buyback evidence as its reason;
+        # one it omits cites the strongest variant that carried it, plus the block-scope
+        # cross-check when that shows the buyback never reached block output
+        if on:
+            reason = buyback_reason or f"part of the selected config ({chosen['label']})"
+            if caveat and caveat not in reason:
+                reason += f"; {caveat}"
+        else:
+            reason = "the selected config omits it"
+            best_variant = best_in_subset(subset)
+            if best_variant is not None:
+                reason += f"; {best_variant['label']} measured x{chosen['ms'] / best_variant['ms']:.2f} the speed of the selected config"
+                if best_variant["err"] and chosen["err"]:
+                    reason += f", error {best_variant['err']:.5f} vs {chosen['err']:.5f}"
+            if block_buyback_survives(block_config_id) is False:
+                reason += "; the block cross-check found no output-error change from it at this shape"
+        rows.append((ui_name, current(setting_key), str(bool(on)), reason))
+
+    if use_quantized:
+        toggle_row("sdnq_attention_smooth_k", "Use Smooth K", chosen["settings"]["smooth"], smooth_reason, [entry for entry in pool + capped if entry["settings"]["smooth"]], "int8-mm-smooth")
+        toggle_row("sdnq_attention_use_hadamard", "Use Hadamard", chosen["settings"]["hadamard"], hadamard_reason, [entry for entry in pool + capped if entry["settings"]["hadamard"]], "int8-mm-hadamard", caveat="hangs torch compile on non pow2 head dims (SD 1.5)")
+    else:
+        if smooth_rec is not None:
+            rows.append(("Use Smooth K", current("sdnq_attention_smooth_k"), str(smooth_rec), smooth_reason))
+        if hadamard_rec is not None:
+            rows.append(("Use Hadamard", current("sdnq_attention_use_hadamard"), str(hadamard_rec), hadamard_reason))
 
     rows.append(("Hadamard Group Size", current("sdnq_attention_hadamard_group_size"), "256", "values above head dim are clamped; non pow2 values floor to the nearest power of 2"))
 
@@ -2761,27 +3238,29 @@ def build_recommendations(all_results, fp8_result, prep_status, block_results=No
         emit(f"[yellow]{differing} settings differ from the recommended values, change them in Compute Settings -> SDNQ Attention[/yellow]")
     else:
         emit("[green]current settings already match the recommendations[/green]")
-    if not use_quantized:
+    if not use_quantized and not qk_inconclusive:
         emit("[dim]qk quantization is not worth it here, so MatMul type recommends disabled; the smooth k and hadamard rows show what to pick if it is enabled anyway[/dim]")
 
     notes = []
-    # per-shape qk verdicts: the table above judges one reference shape, but the settings
-    # are global and workloads differ; a split gpu (video wins, image loses) shows here
-    # rather than being averaged away. cross and te shapes are prep-dominated, skip them
+    # per-shape joint verdicts: the table above judges one reference shape, but the
+    # settings are global and workloads differ; a split gpu (video wins, image loses)
+    # shows here rather than being averaged away, and each shape names the config its
+    # star selected. cross and te shapes are prep-dominated, skip them
     shape_verdicts = []
     for shape_label in recommendation_presets:
         shape_results = all_results.get(shape_label)
         if not shape_results:
             continue
         shape_noquant_ms, _err = measured(shape_results, "noquant")
-        shape_int8_ms, _err = measured(shape_results, "int8")
-        if shape_noquant_ms and shape_int8_ms:
-            shape_test = speed_verdict(shape_int8_ms, shape_noquant_ms, sigma=pair_sigma(shape_results.get("int8") or {}, "ms", shape_results.get("noquant") or {}, "ms"))
+        shape_chosen, shape_pool, _shape_capped = select_attention_config(shape_results)
+        if shape_noquant_ms and shape_chosen is not None:
+            shape_sigma = pair_sigma(shape_results.get(shape_chosen["config_id"]) or {}, "ms", shape_results.get("noquant") or {}, "ms")
+            shape_test = speed_verdict(shape_chosen["ms"], shape_noquant_ms, sigma=shape_sigma, z=sidak_z_for(len(shape_pool)))
             word = {"faster": "enabled", "not_faster": "disabled", "inconclusive": "inconclusive"}[shape_test]
-            shape_verdicts.append((word, f"{shape_label} {word} (x{shape_noquant_ms / shape_int8_ms:.2f})"))
+            shape_verdicts.append((word, f"{shape_label} {word} ({shape_chosen['label']} x{shape_noquant_ms / shape_chosen['ms']:.2f})"))
     if len(shape_verdicts) > 1:
         split = len({word for word, _text in shape_verdicts}) > 1
-        line = f"qk verdict by shape: {', '.join(text for _word, text in shape_verdicts)}"
+        line = f"verdict by shape: {', '.join(text for _word, text in shape_verdicts)}"
         if split:
             notes.append(f"[yellow]{line}; settings are global, pick for the shapes you generate at[/yellow]")
         else:
@@ -2806,7 +3285,7 @@ def build_recommendations(all_results, fp8_result, prep_status, block_results=No
     if prep_status == "failing_dynamic":
         notes.append("[red]generation fails here: compile cannot build the dynamic-shape prep. fix: set SDNQ_COMPILE_KWARGS='{\"dynamic\": false}' (verified on this machine) or install msvc build tools; numbers above use that workaround[/red]")
     elif prep_status == "failing":
-        notes.append("[red]generation fails here: torch compile is broken. fix: disable Dequantize using torch.compile or install msvc build tools; numbers above use eager prep[/red]")
+        notes.append("[red]generation fails here: torch compile is broken. fix: set SDNQ_USE_TORCH_COMPILE=0 or install msvc build tools; numbers above use eager prep[/red]")
     if not fp8_result["qk"][0]:
         if fp8_failure_is_capability(fp8_result["qk"][1]):
             notes.append("[red]float8_e4m3fn unsupported on this gpu: selecting it in either dropdown fails generation[/red]")
@@ -2816,8 +3295,11 @@ def build_recommendations(all_results, fp8_result, prep_status, block_results=No
     if sage_ms and int8_ms:
         notes.append(f"vs sage at {reference}: sdnq int8 {int8_ms:.2f} ms, sage {sage_ms:.2f} ms; sdnq also covers masks, gqa, causal")
     sagefp16_ms, _sagefp16_err = measured(results, "sagefp16")
-    if sagefp16_ms:
-        notes.append("sage fp16 accum: benchmark-only, no sdnext setting reaches it (sage pins fp32 accum on sm86)")
+    pvaccum_ms, _pvaccum_err = measured(results, "pvaccum")
+    if sagefp16_ms and pvaccum_ms:
+        notes.append(f"sage fp16 accum {sagefp16_ms:.2f} ms vs sdnq unquantized-pv accum {pvaccum_ms:.2f} ms: the same accumulation mode with the same overflow tail; sdnext reaches the sdnq one via SDNQ Attention use FP16 Accumulation with PV MatMul disabled, sage itself stays pinned to fp32 accum")
+    elif sagefp16_ms:
+        notes.append("sage fp16 accum: benchmark-only for sage (sdnext pins its fp32 accum on sm86); the equivalent sdnq mode is the unquantized-pv accum config")
     # compare flash against the config the verdict above actually recommends
     amdflash_ms, _amdflash_err = measured(results, "amdflash")
     if amdflash_ms:
@@ -2889,10 +3371,12 @@ def build_dequant_recommendations(dequant_results, weight_dequant_result, varian
     mode_ids = {cfg["weights_dtype"]: dtype_id for dtype_id, _label, cfg in dequant_dtype_configs}
     mm_id = mode_ids.get(weights_mode, "int8")
 
-    # the compile toggle is output-neutral (dequant drift is checked separately), so its verdict
-    # is a symmetric faster/slower test (margin 1.0) at the layer-forward scope the option gates,
-    # voted across every measured shape; the standalone kernel can lose to eager on small layers
-    # from launch overhead alone, which is why it never decides this row
+    # the compile toggle became automatic: sdnq compiles whenever triton is available and
+    # SDNQ_USE_TORCH_COMPILE is the only override, so the verdict is a note addressed to the
+    # env var rather than a settings row. it stays a symmetric faster/slower test (margin 1.0)
+    # at the layer-forward scope compile gates, voted across every measured shape; the
+    # standalone kernel can lose to eager on small layers from launch overhead alone, which
+    # is why it never decides the verdict
     compile_id = mm_id if entry(mm_id).get("fwd_eager_ms") and entry(mm_id).get("fwd_compiled_ms") else "int8"
     fwd_votes = []
     for shape_label in dequant_results:
@@ -2902,35 +3386,33 @@ def build_dequant_recommendations(dequant_results, weight_dequant_result, varian
             test = speed_verdict(fwd_compiled, fwd_eager, sigma=pair_sigma(vote_row, "fwd_compiled_ms", vote_row, "fwd_eager_ms"), margin=1.0)
             fwd_votes.append((fwd_eager / fwd_compiled, test))
     int8_eager, int8_compiled = entry("int8").get("eager_ms"), entry("int8").get("compiled_ms")
+    try:
+        from sdnq.common import use_torch_compile as compile_active
+    except Exception:
+        compile_active = None
+    compile_origin = "SDNQ_USE_TORCH_COMPILE" if os.environ.get("SDNQ_USE_TORCH_COMPILE", None) is not None else "automatic with triton"
+    compile_state = {True: "on", False: "off"}.get(compile_active, "unknown")
+    compile_note = None
     if fwd_votes:
         ratios = sorted(ratio for ratio, _test in fwd_votes)
         span = f"x{ratios[0]:.2f}" if len(ratios) == 1 else f"x{ratios[0]:.2f}-x{ratios[-1]:.2f}"
         scope_text = f"{compile_id} layer forward measured {span} compiled vs eager across {len(fwd_votes)} shape{'s' if len(fwd_votes) > 1 else ''}"
         kinds = {test for _ratio, test in fwd_votes}
         if "faster" in kinds and "not_faster" not in kinds:
-            compile_choice, compile_reason = "True", scope_text
+            verdict_text = "keep it on" if compile_active in {True, None} else "[yellow]compiled is faster here, drop SDNQ_USE_TORCH_COMPILE=0[/yellow]"
         elif "not_faster" in kinds and "faster" not in kinds:
-            compile_choice, compile_reason = "False", scope_text
+            verdict_text = "SDNQ_USE_TORCH_COMPILE=0 would help on this gpu" if compile_active in {True, None} else "keeping it off matches the measurement"
         elif "faster" in kinds:
             n_faster = sum(1 for _ratio, test in fwd_votes if test == "faster")
             n_slower = sum(1 for _ratio, test in fwd_votes if test == "not_faster")
-            compile_choice = current("sdnq_dequantize_compile")
-            compile_reason = f"{scope_text}; split verdict ({n_faster} faster, {n_slower} slower), keeping the current setting"
+            verdict_text = f"split verdict ({n_faster} faster, {n_slower} slower)"
         else:
-            compile_choice = current("sdnq_dequantize_compile")
-            compile_reason = f"{scope_text}, within this run's noise; keeping the current setting"
-        rows.append(("Dequantize using torch.compile", current("sdnq_dequantize_compile"), compile_choice, compile_reason))
+            verdict_text = "within this run's noise"
+        compile_note = f"dequant torch.compile ({compile_state}, {compile_origin}): {scope_text}; {verdict_text}"
     elif int8_eager and int8_compiled:
         compile_test = speed_verdict(int8_compiled, int8_eager, sigma=pair_sigma(entry("int8"), "compiled_ms", entry("int8"), "eager_ms"), margin=1.0)
-        compile_reason = f"int8 dequant kernel measured {ratio_text(int8_eager, int8_compiled)} compiled vs eager, no layer forward data"
-        if compile_test == "inconclusive":
-            compile_choice = current("sdnq_dequantize_compile")
-            compile_reason += "; within this run's noise, keeping the current setting"
-        else:
-            compile_choice = str(compile_test == "faster")
-        rows.append(("Dequantize using torch.compile", current("sdnq_dequantize_compile"), compile_choice, compile_reason))
-    elif int8_eager:
-        rows.append(("Dequantize using torch.compile", current("sdnq_dequantize_compile"), current("sdnq_dequantize_compile"), "compiled int8 dequant unavailable, keeping the current value"))
+        verdict_text = {"faster": "keep it on", "not_faster": "SDNQ_USE_TORCH_COMPILE=0 would help on this gpu", "inconclusive": "within this run's noise"}[compile_test]
+        compile_note = f"dequant torch.compile ({compile_state}, {compile_origin}): int8 dequant kernel measured {ratio_text(int8_eager, int8_compiled)} compiled vs eager, no layer forward data; {verdict_text}"
 
     # judge quantized matmul on the dtype the current config would quantize with, falling back to int8;
     # speed never wins alone: the faster path must also hold output error within recommend_error_cap
@@ -2959,7 +3441,7 @@ def build_dequant_recommendations(dequant_results, weight_dequant_result, varian
         fwd_err = mm_entry.get("fwd_err")
         err_ok = not (fwd_err and best_err) or best_err <= fwd_err * recommend_error_cap
         best_entry = mm_entry if best_sel == "enabled" else float_mm_entry(mm_id, best_sel)
-        mm_test = speed_verdict(best_ms, mm_entry["fwd_ms"], sigma=pair_sigma(best_entry, "mm_ms", mm_entry, "fwd_ms"), z=sidak_z.get(len(mm_candidates), sidak_z[4]))
+        mm_test = speed_verdict(best_ms, mm_entry["fwd_ms"], sigma=pair_sigma(best_entry, "mm_ms", mm_entry, "fwd_ms"), z=sidak_z_for(len(mm_candidates)))
         recommend_mm = mm_test == "faster" and err_ok
         mm_reason = f"{mm_id} quantized matmul ({best_resolved}) measured {ratio_text(mm_entry['fwd_ms'], best_ms)} vs the dequant path"
         if fwd_err and best_err:
@@ -2978,6 +3460,9 @@ def build_dequant_recommendations(dequant_results, weight_dequant_result, varian
             mm_reason += f"; enabled resolves to {best_resolved} for {mm_id} weights"
         else:
             mm_reason += f"; enabled (float8_e4m3fn) failed on this gpu for {mm_id} weights"
+        accum_alt = float_mm.get(f"{mm_id}+float16+accum") or {}
+        if accum_alt.get("mm_ms"):
+            mm_reason += f"; float16 mm with SDNQ_TRITON_MM_USE_FP16_ACCUM=1 measured {accum_alt['mm_ms']:.3f} ms (env var, not a dropdown value)"
         if mm_test == "inconclusive" and err_ok:
             mm_choice = current("sdnq_quantize_matmul_mode")
             mm_reason += "; too close to the margin to call at this run's noise, keeping the current setting"
@@ -3084,7 +3569,7 @@ def build_dequant_recommendations(dequant_results, weight_dequant_result, varian
             rows.append(("Quantize convolutional layers", current("sdnq_quantize_conv_layers"), str(conv_free), conv_reason))
         if conv_int8.get("fwd_ms") and conv_mm_rows:
             best_mm_id, best_mm = min(conv_mm_rows, key=lambda item: item[1]["fwd_ms"])
-            conv_mm_test = speed_verdict(best_mm["fwd_ms"], conv_int8["fwd_ms"], sigma=pair_sigma(best_mm, "fwd_ms", conv_int8, "fwd_ms"), z=sidak_z.get(len(conv_mm_rows), sidak_z[4]))
+            conv_mm_test = speed_verdict(best_mm["fwd_ms"], conv_int8["fwd_ms"], sigma=pair_sigma(best_mm, "fwd_ms", conv_int8, "fwd_ms"), z=sidak_z_for(len(conv_mm_rows)))
             mm_err_ok = not (best_mm.get("out_err") and conv_int8.get("out_err")) or best_mm["out_err"] <= conv_int8["out_err"] * recommend_error_cap
             conv_mm_reason = f"{best_mm_id} measured {best_mm['fwd_ms']:.3f} vs {conv_int8['fwd_ms']:.3f} ms for the int8 conv dequant path at {conv_shapes[0][0]}, output error {best_mm.get('out_err', 0):.5f} vs {conv_int8.get('out_err', 0):.5f}"
             other_base, _other_int8, other_mm_rows = conv_per_shape.get(conv_shapes[1][0], ({}, {}, [])) if len(conv_shapes) > 1 else ({}, {}, [])
@@ -3114,6 +3599,8 @@ def build_dequant_recommendations(dequant_results, weight_dequant_result, varian
         emit("[green]current settings already match the recommendations[/green]")
 
     notes = []
+    if compile_note:
+        notes.append(compile_note)
     speedups = []
     for dtype_id, label, _cfg in dequant_dtype_configs:
         text = ratio_text(entry(dtype_id).get("eager_ms"), entry(dtype_id).get("compiled_ms"))
@@ -3288,10 +3775,23 @@ def main():
             sys.exit(1)
     known_blocks = [config_id for config_id, _w, _mm, _a in block_configs]
     selected_blocks = None if args.block_configs.strip().lower() == "all" else [s.strip() for s in args.block_configs.split(",") if s.strip()]
+    selected_geometries = None if args.block_geometries.strip().lower() == "all" else [s.strip() for s in args.block_geometries.split(",") if s.strip()]
+    if selected_geometries is not None:
+        unknown_geometries = [s for s in selected_geometries if s not in block_geometries]
+        if unknown_geometries:
+            console.print(f"[red]unknown block geometry(ies): {', '.join(unknown_geometries)}; available: {', '.join(block_geometries)}[/red]")
+            sys.exit(1)
     if selected_blocks is not None:
         unknown_blocks = [s for s in selected_blocks if s not in known_blocks]
         if unknown_blocks:
             console.print(f"[red]unknown block config(s): {', '.join(unknown_blocks)}; available: {', '.join(known_blocks)}[/red]")
+            sys.exit(1)
+    known_attention = [config_id for config_id, _label, _kwargs in bench_configs]
+    selected_attention = None if args.configs.strip().lower() == "all" else [s.strip() for s in args.configs.split(",") if s.strip()]
+    if selected_attention is not None:
+        unknown_attention = [s for s in selected_attention if s not in known_attention]
+        if unknown_attention:
+            console.print(f"[red]unknown attention config(s): {', '.join(unknown_attention)}; available: {', '.join(known_attention)}[/red]")
             sys.exit(1)
     known_variants = [variant_id for variant_id, _cfg in dequant_variant_configs]
     variants_arg = args.dequant_variants.strip().lower()
@@ -3335,11 +3835,14 @@ def main():
             bench_dtype = devices.dtype
     else:
         bench_dtype = {"bf16": torch.bfloat16, "fp16": torch.float16}[args.dtype]
-    selected = list(full_run) if args.shapes.strip().lower() == "all" else [s.strip() for s in args.shapes.split(",") if s.strip()]
+    shapes_arg = args.shapes.strip().lower()
+    shape_run_aliases = {"all": full_run, "sparse": sparse_run, "gate": gate_run}
+    selected = list(shape_run_aliases[shapes_arg]) if shapes_arg in shape_run_aliases else [s.strip() for s in args.shapes.split(",") if s.strip()]
     unknown = [s for s in selected if s not in shape_presets]
     if unknown:
         console.print(f"[red]unknown shape preset(s): {', '.join(unknown)}; available: {', '.join(shape_presets)}[/red]")
         sys.exit(1)
+    resolve_output_paths(args)
     global pending_outputs # pylint: disable=global-statement
     pending_outputs = dict(save=args.save, json=args.json, args=args, sections=sections, selected=selected)
     print_banner(selected, sections, args)
@@ -3361,13 +3864,13 @@ def main():
         if free_vram_gb() < 2.0:
             emit(f"[yellow]skipping dequant benchmarks: needs about 2 gb free vram, {free_vram_gb():.1f} gb available[/yellow]")
         else:
-            from modules.sdnq.common import check_torch_compile
+            from sdnq.common import check_torch_compile
             if not check_torch_compile():
                 # the module-level compiled dequant is a passthrough with the option off; swap in
                 # a real compiled variant so the compiled fwd rows measure what enabling it gives
-                from modules.sdnq import dequantizer as dequantizer_module
+                from sdnq import dequantizer as dequantizer_module
                 dequantizer_module.dequantize_weight_compiled = get_compiled_dequantize_weight()
-                emit("[yellow]Dequantize using torch.compile is off in the current config: compiled fwd rows are measured with a tool-compiled dequant, matching the webui after enabling it[/yellow]")
+                emit("[yellow]sdnq torch.compile is off (SDNQ_USE_TORCH_COMPILE=0): compiled fwd rows are measured with a tool-compiled dequant, matching the webui with it back on[/yellow]")
             for index, (shape_label, out_features, in_features) in enumerate(dequant_shapes, start=1):
                 dequant_results[shape_label] = bench_dequant_shape(shape_label, out_features, in_features, args.iters, args.warmup, position=(index, len(dequant_shapes)), config_timeout=args.config_timeout, selected_dtypes=selected_dtypes)
                 torch_device_module.empty_cache()
@@ -3399,18 +3902,20 @@ def main():
         if free_vram_gb() < 3.0:
             emit(f"[yellow]skipping block benchmarks: needs about 3 gb free vram, {free_vram_gb():.1f} gb available[/yellow]")
         else:
-            bench_block_section(args.iters, args.warmup, config_timeout=args.config_timeout, selected=selected_blocks)
+            bench_block_section(args.iters, args.warmup, config_timeout=args.timeout_flag, selected=selected_blocks, geometries=selected_geometries)
+            if "attention" not in sections:
+                emit_block_splits()
 
     if "attention" in sections:
         # bench the prep mode the advice points to: compiled, static workaround, or eager
         if prep_status == "failing_dynamic":
-            from modules.sdnq.kernels import triton_atten as atten_module
+            from sdnq.kernels import triton_atten as atten_module
             inner = getattr(atten_module.get_attn_inputs, "_torchdynamo_orig_callable", None)
             atten_module.get_attn_inputs = torch.compile(inner, fullgraph=True, dynamic=False)
             emit("[yellow]dynamic-shape compile is broken here: benchmarking with the dynamic=false workaround applied, numbers match the webui after setting SDNQ_COMPILE_KWARGS='{\"dynamic\": false}'[/yellow]")
         elif prep_status == "failing":
-            emit("[yellow]torch compile is broken here: benchmarking with eager input prep, numbers match the webui after disabling Dequantize using torch.compile[/yellow]")
-            from modules.sdnq.kernels import triton_atten as atten_module
+            emit("[yellow]torch compile is broken here: benchmarking with eager input prep, numbers match the webui after setting SDNQ_USE_TORCH_COMPILE=0[/yellow]")
+            from sdnq.kernels import triton_atten as atten_module
             inner = getattr(atten_module.get_attn_inputs, "_torchdynamo_orig_callable", None)
             if inner is not None: # swap in the eager prep; a disable toggle raises on torch 2.13+
                 atten_module.get_attn_inputs = inner
@@ -3421,7 +3926,8 @@ def main():
             if free_vram_gb() < needed:
                 emit(f"[yellow]skipping {preset}: needs about {needed:.0f} gb free vram, {free_vram_gb():.1f} gb available[/yellow]")
                 continue
-            all_results[preset] = bench_shape(preset, args.iters, args.warmup, position=(index, len(selected)), config_timeout=args.config_timeout, fp8_result=fp8_result)
+            all_results[preset] = bench_shape(preset, args.iters, args.warmup, position=(index, len(selected)), config_timeout=args.timeout_flag, fp8_result=fp8_result, selected=selected_attention)
+        emit_block_splits()
         build_recommendations(all_results, fp8_result, prep_status, block_results=(report.get("block") or {}).get("results"), block_variants=report.get("blocks"))
 
     if drift_samples:

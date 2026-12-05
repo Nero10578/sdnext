@@ -70,8 +70,8 @@ EXAMPLE_DOC_STRING = """
 def prompt_to_json(prompt):
     """Normalize a JSON caption to the compact form Ideogram 4 trained on, or wrap plain text.
     Ideogram 4 expects a structured JSON caption serialized compactly. A valid JSON prompt is
-    re-serialized to that form; a plain-text prompt is wrapped in a minimal caption so it stays
-    in distribution instead of tripping the weight-baked "blocked by safety filter" placeholder.
+    re-serialized to that form; a plain-text prompt is wrapped in a minimal caption, which still
+    often returns the weight-baked "blocked by safety filter" placeholder.
     """
     import json
     if isinstance(prompt, list):
@@ -430,8 +430,8 @@ class Ideogram4Pipeline(DiffusionPipeline):
         from modules import shared, devices
         if not shared.opts.model_ideogram4_enable_pe:
             prompt = prompt_to_json(prompt)
-        self.text_encoder.to(self._execution_device)
         try:
+            self.text_encoder.to(self._execution_device) # a move that fails partway leaves the moved part on the gpu
             prompt = self._encode_prompt(prompt, grid_h, grid_w, max_sequence_length, device)
         finally:
             if shared.opts.diffusers_offload_mode != 'none':
@@ -653,7 +653,7 @@ class Ideogram4Pipeline(DiffusionPipeline):
         # 4. Set up the resolution-aware logit-normal schedule on the scheduler.
         schedule_mu = _resolution_aware_mu(height=height, width=width, base_mu=mu)
         sigmas = _logit_normal_sigmas(num_inference_steps, schedule_mu, std=std, device=device)
-        self.scheduler.set_timesteps(sigmas=sigmas.tolist(), device=device)
+        self.scheduler.set_timesteps(sigmas=sigmas.tolist(), device=device) # pylint: disable=unexpected-keyword-arg
         timesteps = self.scheduler.timesteps
         self._num_timesteps = len(timesteps) # pylint: disable=attribute-defined-outside-init
 
@@ -741,7 +741,9 @@ class Ideogram4Pipeline(DiffusionPipeline):
                 latents = self.scheduler.step(-v, t, latents, return_dict=False)[0]
 
                 if callback_on_step_end is not None:
-                    callback_kwargs = {k: locals()[k] for k in callback_on_step_end_tensor_inputs}
+                    callback_kwargs = {}
+                    for k in callback_on_step_end_tensor_inputs:
+                        callback_kwargs[k] = locals()[k]
                     callback_outputs = callback_on_step_end(self, i, t, callback_kwargs)
                     latents = callback_outputs.pop("latents", latents)
 

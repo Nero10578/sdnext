@@ -1,4 +1,5 @@
 import os
+import gc
 import sys
 import time
 import contextlib
@@ -79,8 +80,6 @@ def get_backend(shared_cmd_opts):
     args = shared_cmd_opts
     if args.use_openvino:
         name = 'openvino'
-    elif args.use_directml:
-        name = 'directml'
     elif has_xpu():
         name = 'ipex'
     elif has_zluda():
@@ -131,11 +130,6 @@ def get_gpu_info():
                     'devices': devices,
                     'openvino': get_package_version("openvino"),
                 }
-            elif backend == 'directml':
-                return {
-                    'device': f'{torch.cuda.get_device_name(torch.cuda.current_device())} n={torch.cuda.device_count()}',
-                    'directml': get_package_version("torch-directml"),
-                }
             else:
                 return {}
         except Exception:
@@ -150,7 +144,10 @@ def get_gpu_info():
                 }
             elif backend == 'cuda' or backend == 'zluda':
                 return {
-                    'device': f'{torch.cuda.get_device_name(torch.cuda.current_device())} n={torch.cuda.device_count()} arch={torch.cuda.get_arch_list()[-1]} capability={torch.cuda.get_device_capability(device)}',
+                    'device': f'"{torch.cuda.get_device_name(torch.cuda.current_device())}"',
+                    'count': torch.cuda.device_count(),
+                    'arch': torch.cuda.get_arch_list()[-1],
+                    'capability': torch.cuda.get_device_capability(torch.cuda.current_device()),
                     'cuda': torch.version.cuda,
                     'cudnn': torch.backends.cudnn.version(),
                     'driver': get_driver(),
@@ -176,10 +173,6 @@ def get_cuda_device_string():
         if cmd_opts.device_id is not None:
             return f"xpu:{cmd_opts.device_id}"
         return "xpu"
-    elif backend == 'directml' and torch.dml.is_available():
-        if cmd_opts.device_id is not None:
-            return f"privateuseone:{cmd_opts.device_id}"
-        return torch.dml.get_device_string(torch.dml.default_device().index)
     else:
         if cmd_opts.device_id is not None:
             return f"cuda:{cmd_opts.device_id}"
@@ -189,7 +182,7 @@ def get_cuda_device_string():
 def get_optimal_device_name():
     if backend == 'openvino':
         return "cpu"
-    if cuda_ok or backend == 'directml':
+    if cuda_ok:
         return get_cuda_device_string()
     if has_mps() and backend != 'openvino':
         return "mps"
@@ -205,18 +198,14 @@ def torch_gc(force: bool = False, fast: bool = False, reason: str | None = None)
         mem_dict = memstats.memory_stats()
         gpu_dict = mem_dict.get('gpu', {})
         ram_dict = mem_dict.get('ram', {})
-        oom = gpu_dict.get('oom', 0)
         ram = ram_dict.get('used', 0)
-        if backend == "directml":
-            gpu = torch.cuda.memory_allocated() / (1 << 30)
-        else:
-            gpu = gpu_dict.get('used', 0)
+        oom = gpu_dict.get('oom', 0)
+        gpu = gpu_dict.get('used', 0)
         used_gpu = round(100 * gpu / gpu_dict.get('total', 1)) if gpu_dict.get('total', 1) > 1 else 0
         used_ram = round(100 * ram / ram_dict.get('total', 1)) if ram_dict.get('total', 1) > 1 else 0
         return gpu, used_gpu, ram, used_ram, oom
 
     global previous_oom # pylint: disable=global-statement
-    import gc
     from modules import timer, memstats
     from modules.shared import cmd_opts
 
@@ -242,14 +231,32 @@ def torch_gc(force: bool = False, fast: bool = False, reason: str | None = None)
     if force:
         # actual gc
         collected = gc.collect() if not fast else 0 # python gc
-        if cuda_ok:
-            try:
-                with torch.cuda.device(get_cuda_device_string()):
-                    torch.cuda.synchronize()
-                    torch.cuda.empty_cache() # cuda gc
+        if collected > 0:
+            gc.collect() # deal with weakref cycles
+        try:
+            if hasattr(torch, "accelerator") and torch.accelerator.is_available(): # torch >= 2.6
+                if hasattr(torch.accelerator, "synchronize"):
+                    torch.accelerator.synchronize()
+                if hasattr(torch.accelerator, "empty_cache"):
+                    torch.accelerator.empty_cache()
+                if hasattr(torch.accelerator, "empty_host_cache") and backend != 'mps':
+                    torch.accelerator.empty_host_cache()
+                if torch.cuda.is_available() and hasattr(torch.cuda, "ipc_collect"):
                     torch.cuda.ipc_collect()
-            except Exception as e:
-                log.error(f'GC: {e}')
+                elif hasattr(torch, "xpu") and hasattr(torch.xpu, "ipc_collect"):
+                    torch.xpu.ipc_collect()
+            elif torch.cuda.is_available(): # Fallback for older PyTorch versions
+                torch.cuda.synchronize()
+                torch.cuda.empty_cache()
+                if hasattr(torch.cuda, "ipc_collect"):
+                    torch.cuda.ipc_collect()
+            elif hasattr(torch, "xpu") and torch.xpu.is_available():
+                torch.xpu.synchronize()
+                torch.xpu.empty_cache()
+                if hasattr(torch.xpu, "ipc_collect"):
+                    torch.xpu.ipc_collect()
+        except Exception as e:
+            log.error(f'Torch GC: {e}')
     else:
         return gpu, ram
     t1 = time.time()
@@ -363,7 +370,7 @@ def test_bf16():
     if bf16_ok is not None:
         return bf16_ok
     if opts.cuda_dtype != 'BF16': # don't override if the user sets it
-        if sys.platform == "darwin" or backend in {'directml', 'cpu'}: # override
+        if sys.platform == "darwin" or backend == 'cpu': # override
             bf16_ok = False
             return bf16_ok
         elif backend == 'openvino':
@@ -442,11 +449,13 @@ def test_triton(early: bool = False):
             except Exception:
                 pass
         torch_info.set(triton=triton_version)
+    try:
+        triton_threads = torch._inductor.config.decide_compile_threads() # pylint: disable=protected-access
+    except Exception:
+        triton_threads = None
     t1 = time.time()
     fn = f'{sys._getframe(2).f_code.co_name}:{sys._getframe(1).f_code.co_name}' # pylint: disable=protected-access
-    log.debug(f'Triton: pass={triton_ok} version={triton_version} fn={fn} time={t1-t0:.2f}')
-    if not triton_ok and opts is not None:
-        opts.sdnq_dequantize_compile = False
+    log.debug(f'Triton: pass={triton_ok} version={triton_version} fn={fn} threads={triton_threads} time={t1-t0:.2f}')
     return triton_ok
 
 
@@ -488,65 +497,60 @@ def override_ipex_math():
             log.warning(f'Torch ipex: {e}')
 
 
+def report_attention():
+    from importlib.metadata import version
+    try:
+        flash = version('flash-attn')
+    except Exception:
+        flash = False
+    try:
+        sage = version('sageattention')
+    except Exception:
+        sage = False
+    try:
+        xformers = version('xformers')
+    except Exception:
+        xformers = False
+    try:
+        kernels = version('kernels')
+    except Exception:
+        kernels = False
+    from diffusers.models import attention_dispatch as a
+    try:
+        import sdnq
+        sdnq_ver = sdnq.__version__
+    except Exception:
+        sdnq_ver = False
+    # log.debug(f'Attention available: flash={a._CAN_USE_FLASH_ATTN} flash3={a._CAN_USE_FLASH_ATTN_3} sage={a._CAN_USE_SAGE_ATTN} flex={a._CAN_USE_FLEX_ATTN} npu={a._CAN_USE_NPU_ATTN} xla={a._CAN_USE_XLA_ATTN} xformers={a._CAN_USE_XFORMERS_ATTN} kernels={a.is_kernels_available()} sdnq=True') # pylint: disable=protected-access
+    log.debug(f'Attention available: sdnq={sdnq_ver} flash={flash} sage={sage} flex={a._CAN_USE_FLEX_ATTN} xformers={xformers} npu={a._CAN_USE_NPU_ATTN} xla={a._CAN_USE_XLA_ATTN} kernels={kernels}') # pylint: disable=protected-access
+
+
 def set_sdpa_params():
     try:
+        global sdpa_original # pylint: disable=global-statement
+        report = sdpa_original is None
         try:
-            global sdpa_original # pylint: disable=global-statement
             if sdpa_original is not None:
                 torch.nn.functional.scaled_dot_product_attention = sdpa_original
             else:
                 sdpa_original = torch.nn.functional.scaled_dot_product_attention
         except Exception as err:
-            log.warning(f'Torch attention: type="sdpa" {err}')
-
+            log.warning(f'Attention: type="SDPA" {err}')
         try:
+            options = {}
             torch.backends.cuda.enable_flash_sdp('Flash' in opts.sdp_options or 'Flash attention' in opts.sdp_options)
             torch.backends.cuda.enable_mem_efficient_sdp('Memory' in opts.sdp_options or 'Memory attention' in opts.sdp_options)
             torch.backends.cuda.enable_math_sdp('Math' in opts.sdp_options or 'Math attention' in opts.sdp_options)
             if hasattr(torch.backends.cuda, "allow_fp16_bf16_reduction_math_sdp"): # only valid for torch >= 2.5
+                options['math'] = 'fp16/bf16'
                 torch.backends.cuda.allow_fp16_bf16_reduction_math_sdp(True)
             torch_info.set(attention="sdpa")
-            log.debug(f'Torch attention: type="sdpa" kernels={opts.sdp_options} overrides={opts.sdp_overrides}')
+            log.debug(f'Attention: type="SDPA" kernels={opts.sdp_options} options={options}')
         except Exception as err:
-            log.warning(f'Torch attention: type="sdpa" {err}')
-
-        # Stack hijcaks in reverse order. This gives priority to the last added hijack.
-        # If the last hijack is not compatible, it will use the one before it and so on.
-
-        if 'Dynamic attention' in opts.sdp_overrides:
-            global sdpa_pre_dyanmic_atten # pylint: disable=global-statement
-            sdpa_pre_dyanmic_atten = attention.set_dynamic_attention()
-
-        if 'Flex attention' in opts.sdp_overrides:
-            attention.set_flex_attention()
-
-        if 'Triton Flash attention' in opts.sdp_overrides:
-            attention.set_triton_flash_attention(backend)
-
-        if 'Flash attention' in opts.sdp_overrides:
-            attention.set_ck_flash_attention(backend, device)
-
-        if 'Sage attention' in opts.sdp_overrides:
-            attention.set_sage_attention(backend, device)
-
-        if 'SDNQ attention' in opts.sdp_overrides:
-            attention.set_sdnq_attention()
-
-        from importlib.metadata import version
-        try:
-            flash = version('flash-attn')
-        except Exception:
-            flash = False
-        try:
-            sage = version('sageattention')
-        except Exception:
-            sage = False
-        if flash or sage:
-            log.debug(f'Torch attention installed: flashattn={flash} sageattention={sage}')
-
-        from diffusers.models import attention_dispatch as a
-        log.debug(f'Torch attention available: flash={a._CAN_USE_FLASH_ATTN} flash3={a._CAN_USE_FLASH_ATTN_3} aiter={a._CAN_USE_AITER_ATTN} sage={a._CAN_USE_SAGE_ATTN} flex={a._CAN_USE_FLEX_ATTN} npu={a._CAN_USE_NPU_ATTN} xla={a._CAN_USE_XLA_ATTN} xformers={a._CAN_USE_XFORMERS_ATTN} kernels={a.is_kernels_available()} sdnq=True') # pylint: disable=protected-access
-
+            log.warning(f'Attention: type="SDPA" {err}')
+        attention.install_router([opts.cross_attention_optimization], attention.Platform(backend=backend, device=device), sdpa_original)
+        if report:
+            report_attention()
     except Exception as e:
         log.warning(f'Torch SDPA: {e}')
 
@@ -667,8 +671,6 @@ def randn_without_seed(shape):
 def autocast(disable=False):
     if disable or dtype == torch.float32:
         return contextlib.nullcontext()
-    if backend == 'directml':
-        return torch.dml.amp.autocast(dtype)
     if cuda_ok:
         return torch.autocast("cuda")
     else:
@@ -678,12 +680,40 @@ def autocast(disable=False):
 def without_autocast(disable=False):
     if disable:
         return contextlib.nullcontext()
-    if backend == 'directml':
-        return torch.dml.amp.autocast(enabled=False) if torch.is_autocast_enabled() else contextlib.nullcontext() # pylint: disable=unexpected-keyword-arg
     if cuda_ok:
         return torch.autocast("cuda", enabled=False) if torch.is_autocast_enabled() else contextlib.nullcontext()
     else:
         return torch.autocast("cpu", enabled=False) if torch.is_autocast_enabled() else contextlib.nullcontext()
+
+
+class NullStream: # pylint: disable=too-few-public-methods
+    """Stand-in for a device stream on backends that do not expose one: runs everything synchronously."""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+
+    def synchronize(self):
+        pass
+
+
+def create_stream(target: torch.device | None = None):
+    """Create a stream on the active device so work can run off the default stream.
+    Uses the accelerator-agnostic torch.Stream when available, the cuda/xpu stream api on older torch,
+    and a no-op stream on backends without stream support, so callers never have to branch."""
+    target = target if target is not None else device
+    if hasattr(torch, 'Stream'): # torch >= 2.5
+        try:
+            return torch.Stream(device=target)
+        except Exception:
+            return NullStream()
+    if backend in {'cuda', 'rocm', 'zluda'}:
+        return torch.cuda.Stream(device=target)
+    if backend == 'ipex':
+        return torch.xpu.Stream(device=target)
+    return NullStream()
 
 
 class NansException(Exception):
@@ -752,3 +782,24 @@ def bypass_sdpa_hijacks():
         torch.nn.functional.scaled_dot_product_attention = current_sdpa
         if debug:
             log.debug('SDPA bypass: restored hijacked attention')
+
+
+@contextlib.contextmanager
+def llm_context():
+    """
+    Combined context manager that applies both inference_context and bypass_sdpa_hijacks.
+    """
+    with inference_context(), bypass_sdpa_hijacks():
+        yield
+
+
+def torch_reset() -> None:
+    """
+    Resets PyTorch execution graph, flushes VRAM caches, and syncs streams.
+    """
+    torch_gc(force=True, reason='reset', fast=True)
+    try:
+        if hasattr(torch, "_dynamo"):
+            torch._dynamo.reset() # pylint: disable=protected-access
+    except Exception as e:
+        log.error(f"Torch reset: {e}")

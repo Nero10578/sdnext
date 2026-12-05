@@ -1,5 +1,6 @@
 import os
 from datetime import datetime
+from functools import lru_cache
 import torch
 from modules import shared, sd_models
 from modules.logger import log
@@ -13,44 +14,75 @@ def walk(folder: str):
     return files
 
 
-def stat(folder: str) -> tuple[int, datetime]:
+def stat(folder: str, follow: bool = False, extended: bool = False, exclude: list[str] = []):
+    _files = 0
+    _folders = 0
+    _symlinks = 0
+    _errors = 0
     _size = 0
     _mtime = 0.0
 
     def recurse(folder: str):
-        nonlocal _size, _mtime
+        nonlocal _size, _mtime, _files, _folders, _symlinks, _errors
         with os.scandir(folder) as entries:
             for entry in entries:
                 try:
-                    if entry.is_file(follow_symlinks=False):
+                    if any(part == ex for part in entry.path.split(os.sep) for ex in exclude):
+                        continue
+                    if entry.is_file(follow_symlinks=follow):
                         try:
-                            _stat = entry.stat(follow_symlinks=False)
+                            _stat = entry.stat(follow_symlinks=follow)
                         except Exception:
-                            _stat = os.stat(entry.path, follow_symlinks=False)
+                            _stat = os.stat(entry.path, follow_symlinks=follow)
                         _size += _stat.st_size
+                        _files += 1
                         if _stat.st_mtime > _mtime:
                             _mtime = _stat.st_mtime
-                    elif entry.is_dir(follow_symlinks=False):
+                    elif entry.is_symlink():
+                        _symlinks += 1
+                    elif entry.is_dir(follow_symlinks=follow):
+                        _folders += 1
                         recurse(entry.path)
                 except (FileNotFoundError, PermissionError):
+                    _errors += 1
                     continue
 
     try:
-        if os.path.isfile(folder):
-            _stat = os.stat(folder, follow_symlinks=False)
+        s_folder = str(folder)
+        if any(s_folder in ex for ex in exclude):
+            return _size, datetime.fromtimestamp(_mtime).replace(microsecond=0), _files, _folders, _symlinks, _errors
+        elif os.path.isfile(folder):
+            _stat = os.stat(folder, follow_symlinks=follow)
             _size = _stat.st_size
             _mtime = _stat.st_mtime
+            _files = 1
         elif os.path.isdir(folder):
+            _folders = 1
             recurse(folder)
         else:
             pass
     except (FileNotFoundError, PermissionError):
-        pass
+        _errors += 1
     try:
         _datetime = datetime.fromtimestamp(_mtime).replace(microsecond=0)
     except (OSError, ValueError):
         _datetime = datetime.fromtimestamp(0)
+    if extended:
+        return _size, _datetime, _files, _folders, _symlinks, _errors
     return _size, _datetime
+
+
+@lru_cache(maxsize=4096)
+def _stat_cached(folder: str, follow: bool, extended: bool, exclude: tuple[str, ...]):
+    return stat(folder, follow=follow, extended=extended, exclude=list(exclude))
+
+
+def stat_cached(folder: str, follow: bool = False, extended: bool = False, exclude: list[str] | None = None):
+    return _stat_cached(folder, follow, extended, tuple(exclude or ()))
+
+
+def clear_stat_cache():
+    _stat_cached.cache_clear()
 
 
 class Module:

@@ -14,11 +14,11 @@ import torch
 import huggingface_hub as hf
 from modules.logger import log
 from modules import timer, paths, shared, modelloader, devices, script_callbacks, sd_vae, sd_unet, errors, sd_models_compile, sd_detect, model_quant, sd_hijack_te, sd_hijack_vae, sd_hijack_accelerate, sd_hijack_safetensors, sd_hijack_transformers, sd_hijack_hfhub, attention
-from modules.memstats import memory_stats
+from modules.memstats import memory_stats, gpu_stats
 from modules.shared_helpers import walk_files
 from modules.modeldata import model_data
 from modules.sd_checkpoint import CheckpointInfo, select_checkpoint, list_models, checkpoint_titles, get_closest_checkpoint_match, update_model_hashes, write_metadata, checkpoints_list # pylint: disable=unused-import
-from modules.sd_offload import get_module_names, disable_offload, set_diffuser_offload, apply_balanced_offload, set_accelerate # pylint: disable=unused-import
+from modules.sd_offload import get_module_names, disable_offload, set_diffuser_offload, apply_balanced_offload, set_accelerate, offload_ondemand, reapply_offload # pylint: disable=unused-import
 from modules.sd_models_utils import NoWatermark, get_signature, get_call, path_to_repo, apply_function_to_model, read_state_dict, get_state_dict_from_checkpoint # pylint: disable=unused-import
 
 
@@ -57,8 +57,10 @@ pipe_switch_task_exclude = [
     'Kandinsky5I2IPipeline',
     'GoogleNanoBananaPipeline',
     'Step1XEditPipeline',
+    'LLaDAImagePipeline',
     'BooguImagePipeline',
     'BooguImageTurboPipeline',
+    'ObjectClearPipeline',
 ]
 i2i_pipes = [
     'LEditsPPPipelineStableDiffusion', 'LEditsPPPipelineStableDiffusionXL',
@@ -142,6 +144,22 @@ def set_vae_options(sd_model, vae=None, op:str='model', quiet:bool=False):
                         sd_model.vae.tile_overlap_factor = getattr(sd_model.vae, "tile_overlap_factor_backup", sd_model.vae.tile_overlap_factor)
                     ops['tile'] = sd_model.vae.tile_sample_min_size
                     ops['overlap'] = sd_model.vae.tile_overlap_factor
+                elif hasattr(sd_model.vae, 'tile_sample_min_height') and hasattr(sd_model.vae, 'tile_sample_stride_height'): # 3d vaes tile in pixels, blend is tile minus stride
+                    ratio = int(getattr(sd_model.vae, 'spatial_compression_ratio', 8))
+                    if getattr(sd_model.vae, 'tile_sample_min_height_backup', None) is None:
+                        sd_model.vae.tile_sample_min_height_backup = sd_model.vae.tile_sample_min_height
+                        sd_model.vae.tile_sample_stride_height_backup = sd_model.vae.tile_sample_stride_height
+                    if shared.opts.diffusers_vae_tile_size > 0:
+                        tile = max(int(shared.opts.diffusers_vae_tile_size) // ratio, 2) * ratio
+                        stride = max(int(tile * (1 - shared.opts.diffusers_vae_tile_overlap)) // ratio, 1) * ratio
+                    elif ratio >= 16 and sd_model.vae.tile_sample_min_height_backup < 768:
+                        tile, stride = 768, 576 # upstream reuses the 8x tile geometry, whose 4-latent blend at 16x leaves a visible seam grid
+                    else:
+                        tile, stride = sd_model.vae.tile_sample_min_height_backup, sd_model.vae.tile_sample_stride_height_backup
+                    sd_model.vae.tile_sample_min_height = sd_model.vae.tile_sample_min_width = tile
+                    sd_model.vae.tile_sample_stride_height = sd_model.vae.tile_sample_stride_width = stride
+                    ops['tile'] = tile
+                    ops['stride'] = stride
                 sd_model.vae.enable_tiling()
             else:
                 sd_model.vae.disable_tiling()
@@ -151,7 +169,8 @@ def set_vae_options(sd_model, vae=None, op:str='model', quiet:bool=False):
         ops['upcast'] = True
         sd_model.vqvae.to(torch.float32) # vqvae is producing nans in fp16
     if not quiet and len(ops) > 0:
-        log.quiet(quiet, f'Setting {op}: component=vae {ops}')
+        fn = f'{sys._getframe(2).f_code.co_name}:{sys._getframe(1).f_code.co_name}' # pylint: disable=protected-access
+        log.quiet(quiet, f'Setting {op}: component=vae {ops} fn={fn}')
 
 
 def set_diffuser_options(sd_model, vae=None, op:str='model', offload:bool=True, quiet:bool=False):
@@ -204,7 +223,7 @@ def set_diffuser_options(sd_model, vae=None, op:str='model', offload:bool=True, 
             else:
                 sdnq_use_quantized_matmul = shared.opts.sdnq_quantize_matmul_mode != "disabled"
             if module.quantization_config.use_quantized_matmul != sdnq_use_quantized_matmul:
-                from modules.sdnq.loader import apply_sdnq_options_to_model
+                from sdnq.loader import apply_sdnq_options_to_model
                 # log.debug(f'Setting {op} {module_name}: sdnq_use_quantized_matmul={sdnq_use_quantized_matmul}')
                 module = apply_sdnq_options_to_model(module, use_quantized_matmul=sdnq_use_quantized_matmul)
                 setattr(sd_model, module_name, module)
@@ -219,19 +238,14 @@ def move_model(model, device=None, force=False):
             return
         if hasattr(module, "_hf_hook") and hasattr(module._hf_hook, "execution_device"): # pylint: disable=protected-access
             try:
-                """
-                for k, v in module.named_parameters(recurse=True):
-                    if v.device == torch.device('meta'):
-                        from accelerate.utils import set_module_tensor_to_device
-                        set_module_tensor_to_device(module, k, device, tied_params_map=module._hf_hook.tied_params_map)
-                """
                 module._hf_hook.execution_device = device # pylint: disable=protected-access
-                # module._hf_hook.offload = True
             except Exception as e:
                 if os.environ.get('SD_MOVE_DEBUG', None):
                     log.error(f'Model move execution device: device={device} {e}')
 
     if model is None or device is None:
+        return
+    if getattr(model, 'sdnext_ondemand', False) and device == devices.device: # on-demand components onload at their entry points instead of pre-moves
         return
 
     if hasattr(model, 'pipe'):
@@ -239,7 +253,7 @@ def move_model(model, device=None, force=False):
 
     fn = f'{sys._getframe(2).f_code.co_name}:{sys._getframe(1).f_code.co_name}' # pylint: disable=protected-access
     if getattr(model, 'vae', None) is not None and get_diffusers_task(model) != DiffusersTaskType.TEXT_2_IMAGE:
-        if device == devices.device and model.vae.device.type != "meta": # force vae back to gpu if not in txt2img mode
+        if (device == devices.device) and (model.vae.device.type != "meta") and not getattr(model.vae, 'sdnext_ondemand', False): # force vae back to gpu if not in txt2img mode; on-demand vaes onload at their entry point instead
             model.vae.to(device)
             if hasattr(model.vae, '_hf_hook'):
                 debug_move(f'Model move: to={device} class={model.vae.__class__} fn={fn}') # pylint: disable=protected-access
@@ -248,7 +262,7 @@ def move_model(model, device=None, force=False):
         for name, m in model.components.items():
             if not hasattr(m, "_hf_hook"): # not accelerate hook
                 break
-            if not isinstance(m, torch.nn.Module) or name in model._exclude_from_cpu_offload: # pylint: disable=protected-access
+            if not isinstance(m, torch.nn.Module) or name in getattr(model, '_exclude_from_cpu_offload', []): # modular pipelines lack the attr
                 continue
             for module in m.modules():
                 set_execution_device(module, device)
@@ -265,9 +279,16 @@ def move_model(model, device=None, force=False):
             if hasattr(model, 'device') and model.device == torch.device('meta'):
                 set_execution_device(model, device)
             elif hasattr(model, 'to'):
-                model.to(device)
+                if device == devices.device and getattr(model, 'sdnext_ondemand_modules', None):
+                    pass # the group engine already placed every component; a pipe-level move would only drag on-demand components to the accelerator for the trailing eviction to undo
+                else:
+                    model.to(device)
             if hasattr(model, "prior_pipe"):
                 model.prior_pipe.to(device)
+            if device == devices.device:
+                offload_ondemand(model) # a bulk move must not strand on-demand components on the accelerator; their entry points onload them when needed
+            t1 = timer.now()
+            timer.process.add('offload', t1-t0)
         except Exception as e0:
             if 'Cannot copy out of meta tensor' in str(e0) or 'must be Tensor, not NoneType' in str(e0):
                 if hasattr(model, "components"):
@@ -292,13 +313,11 @@ def move_model(model, device=None, force=False):
                 pass # ignore errors on quantized models
             else:
                 raise e0
-        t1 = time.time()
+            t1 = timer.now()
+            timer.process.add('move', t1-t0)
     except Exception as e1:
-        t1 = time.time()
+        t1 = timer.now()
         log.warning(f'Model move: device={device} {e1}')
-    if 'move' not in timer.process.records:
-        timer.process.records['move'] = 0
-    timer.process.records['move'] += t1 - t0
     if os.environ.get('SD_MOVE_DEBUG', None) is not None or (t1-t0) > 2:
         log.debug(f'Model move: device={device} class={model.__class__.__name__} accelerate={getattr(model, "has_accelerate", False)} fn={fn} time={t1-t0:.2f}') # pylint: disable=protected-access
     devices.torch_gc()
@@ -322,6 +341,8 @@ def move_base(model, device):
 def load_diffuser_initial(diffusers_load_config: dict, op='model'):
     sd_model = None
     checkpoint_info = None
+    if shared.opts.offline_mode:
+        diffusers_load_config["local_files_only"] = True
     ckpt_basename = os.path.basename(shared.cmd_opts.ckpt)
     model_name = modelloader.find_diffuser(ckpt_basename)
     if model_name is not None:
@@ -361,13 +382,16 @@ def hf_prefetch_configs(checkpoint_info: CheckpointInfo | str, diffusers_load_co
 
 
 def load_diffuser_force(detected_model_type: str, checkpoint_info: CheckpointInfo, diffusers_load_config: dict, op='model'):
-    from modules import sdnq # pylint: disable=unused-import
+    import sdnq # pylint: disable=unused-import
     sd_model = None
     global allow_post_quant # pylint: disable=global-statement
     unload_model_weights(op=op)
     shared.sd_model = None
     model_type = detected_model_type.removesuffix('SDNQ').strip()
+    repo_id = path_to_repo(checkpoint_info)
+    modelloader.check_mirror(repo_id)
     try:
+        # explicit load-by-type
         if model_type in ['Stable Cascade']:
             from pipelines.model_stablecascade import load_cascade_combined
             sd_model = load_cascade_combined(checkpoint_info, diffusers_load_config)
@@ -420,9 +444,17 @@ def load_diffuser_force(detected_model_type: str, checkpoint_info: CheckpointInf
             from pipelines.model_flux2 import load_flux2
             sd_model = load_flux2(checkpoint_info, diffusers_load_config)
             allow_post_quant = False
+        elif model_type in ['BluePixel']:
+            from pipelines.model_bluepixel import load_bluepixel
+            sd_model = load_bluepixel(checkpoint_info, diffusers_load_config)
+            allow_post_quant = False
         elif model_type in ['FLUX2Klein']:
             from pipelines.model_flux2_klein import load_flux2_klein
             sd_model = load_flux2_klein(checkpoint_info, diffusers_load_config)
+            allow_post_quant = False
+        elif model_type in ['FLUX3']:
+            from pipelines.model_flux3 import load_flux3
+            sd_model = load_flux3(checkpoint_info, diffusers_load_config)
             allow_post_quant = False
         elif model_type in ['FLEX']:
             from pipelines.model_flex import load_flex
@@ -488,11 +520,27 @@ def load_diffuser_force(detected_model_type: str, checkpoint_info: CheckpointInf
             from pipelines.model_wanai import load_wan
             sd_model = load_wan(checkpoint_info, diffusers_load_config)
             allow_post_quant = False
+        elif model_type in ['PH3Image']:
+            from pipelines.model_minimax import load_p_h3_image
+            sd_model = load_p_h3_image(checkpoint_info, diffusers_load_config)
+            allow_post_quant = False
+        elif model_type in ['MiniMaxH3Image']:
+            from pipelines.model_minimax import load_minimax_image
+            sd_model = load_minimax_image(checkpoint_info, diffusers_load_config)
+            allow_post_quant = False
+        elif model_type in ['MiniMaxH3']:
+            from pipelines.model_minimax import load_minimax
+            sd_model = load_minimax(checkpoint_info, diffusers_load_config)
+            allow_post_quant = False
         elif model_type in ['ChronoEdit']:
             from pipelines.model_chrono import load_chrono
             sd_model = load_chrono(checkpoint_info, diffusers_load_config)
             allow_post_quant = False
-        elif model_type in ['Bria']:
+        elif model_type in ['BriaFibo2']:
+            from pipelines.model_bria import load_bria2
+            sd_model = load_bria2(checkpoint_info, diffusers_load_config)
+            allow_post_quant = False
+        elif model_type in ['BriaFibo']:
             from pipelines.model_bria import load_bria
             sd_model = load_bria(checkpoint_info, diffusers_load_config)
             allow_post_quant = False
@@ -507,6 +555,10 @@ def load_diffuser_force(detected_model_type: str, checkpoint_info: CheckpointInf
         elif model_type in ['JoyEdit']:
             from pipelines.model_joy import load_joyedit
             sd_model = load_joyedit(checkpoint_info, diffusers_load_config)
+            allow_post_quant = False
+        elif model_type in ['Qwen21']:
+            from pipelines.model_qwen21 import load_qwen21
+            sd_model = load_qwen21(checkpoint_info, diffusers_load_config)
             allow_post_quant = False
         elif model_type in ['Qwen']:
             from pipelines.model_qwen import load_qwen
@@ -540,10 +592,6 @@ def load_diffuser_force(detected_model_type: str, checkpoint_info: CheckpointInf
             from pipelines.model_kandinsky import load_kandinsky5
             sd_model = load_kandinsky5(checkpoint_info, diffusers_load_config)
             allow_post_quant = False
-        elif model_type in ['NextStep']:
-            from pipelines.model_nextstep import load_nextstep
-            sd_model = load_nextstep(checkpoint_info, diffusers_load_config) # pylint: disable=assignment-from-none
-            allow_post_quant = False
         elif model_type in ['HunyuanImage']:
             from pipelines.model_hyimage import load_hyimage
             sd_model = load_hyimage(checkpoint_info, diffusers_load_config) # pylint: disable=assignment-from-none
@@ -571,6 +619,14 @@ def load_diffuser_force(detected_model_type: str, checkpoint_info: CheckpointInf
         elif model_type in ['ERNIEImage']:
             from pipelines.model_ernie import load_ernie_image
             sd_model = load_ernie_image(checkpoint_info, diffusers_load_config)
+            allow_post_quant = False
+        elif model_type in ['MOSSImage']:
+            from pipelines.model_moss import load_moss_image
+            sd_model = load_moss_image(checkpoint_info, diffusers_load_config)
+            allow_post_quant = False
+        elif model_type in ['MingImage']:
+            from pipelines.model_ming_image import load_ming_image
+            sd_model = load_ming_image(checkpoint_info, diffusers_load_config)
             allow_post_quant = False
         elif model_type in ['NucleusImage']:
             from pipelines.model_nucleus import load_nucleus
@@ -600,6 +656,10 @@ def load_diffuser_force(detected_model_type: str, checkpoint_info: CheckpointInf
             from pipelines.model_glm import load_glm_image
             sd_model = load_glm_image(checkpoint_info, diffusers_load_config)
             allow_post_quant = False
+        elif model_type in ['LLaDAImage']:
+            from pipelines.model_llada import load_llada_image
+            sd_model = load_llada_image(checkpoint_info, diffusers_load_config)
+            allow_post_quant = False
         elif model_type in ['SDXS']:
             from pipelines.model_sdxs import load_sdxs
             sd_model = load_sdxs(checkpoint_info, diffusers_load_config)
@@ -608,6 +668,15 @@ def load_diffuser_force(detected_model_type: str, checkpoint_info: CheckpointInf
             from pipelines.model_sefi import load_sefi
             sd_model = load_sefi(checkpoint_info, diffusers_load_config)
             allow_post_quant = False
+        elif model_type in ['MageFlow']:
+            from pipelines.model_mageflow import load_mageflow
+            sd_model = load_mageflow(checkpoint_info, diffusers_load_config)
+            allow_post_quant = True
+        # explicit load-by-name
+        elif 'ObjectClear' in checkpoint_info.name:
+            from pipelines.model_objectclear import load_objectclear
+            sd_model = load_objectclear(checkpoint_info, diffusers_load_config)
+            allow_post_quant = False # not compatible
     except Exception as e:
         log.error(f'Load {op}: path="{checkpoint_info.path}" {e}')
         errors.display(e, 'Load')
@@ -717,6 +786,8 @@ def load_diffuser_file(model_type: str, pipeline, checkpoint_info: CheckpointInf
             sd_model = load_sd3(checkpoint_info, diffusers_load_config)
         elif hasattr(pipeline, 'from_single_file'):
             diffusers.loaders.single_file_utils.CHECKPOINT_KEY_NAMES["clip"] = "cond_stage_model.transformer.text_model.embeddings.position_embedding.weight" # patch for diffusers==0.28.0
+            diffusers_load_config['safety_checker'] = None # sd15 specific but we cant know ahead of time
+            diffusers_load_config['requires_safety_checker'] = False # sd15 specific but we cant know ahead of time
             diffusers_load_config['use_safetensors'] = True
             diffusers_load_config.pop('cache_dir', None)
             if shared.opts.stream_load:
@@ -771,7 +842,7 @@ def load_sdnq_module(fn: str, module_name: str, load_method: str):
         return None, module_name, 0
     model_name = os.path.join(fn, module_name)
     try:
-        from modules import sdnq
+        import sdnq
         module = sdnq.load_sdnq_model(
             model_path=model_name,
             quantization_config=quantization_config,
@@ -878,9 +949,8 @@ def set_defaults(sd_model, checkpoint_info: CheckpointInfo):
     sd_model.is_sd2 = hasattr(sd_model, 'cond_stage_model') and hasattr(sd_model.cond_stage_model, 'model') # a1111 compatibility item
     sd_model.is_sd1 = not sd_model.is_sd2 # a1111 compatibility item
     sd_model.logvar = sd_model.logvar.to(devices.device) if hasattr(sd_model, 'logvar') else None # fix for training
-    shared.opts.data["sd_checkpoint_hash"] = checkpoint_info.sha256
     if hasattr(sd_model, "set_progress_bar_config"):
-        sd_model.set_progress_bar_config(bar_format='Progress {rate_fmt}{postfix} {bar} {percentage:3.0f}% {n_fmt}/{total_fmt} {elapsed} {remaining}', ncols=80, colour='#327fba')
+        sd_model.set_progress_bar_config(bar_format='Progress {rate_fmt}{postfix} {bar:15} {percentage:3.0f}% {n_fmt}/{total_fmt} {elapsed} {remaining}', ncols=120, colour='#327fba')
 
 
 def load_diffuser(checkpoint_info: CheckpointInfo | None = None, op='model', revision=None): # pylint: disable=unused-argument
@@ -892,12 +962,15 @@ def load_diffuser(checkpoint_info: CheckpointInfo | None = None, op='model', rev
         "low_cpu_mem_usage": True,
         "torch_dtype": devices.dtype,
         "load_connected_pipeline": True,
-        "safety_checker": None, # sd15 specific but we cant know ahead of time
-        "requires_safety_checker": False, # sd15 specific but we cant know ahead of time
     }
+    if shared.opts.stream_load:
+        diffusers_load_config['disable_mmap'] = True
+    if shared.opts.offload_state_dict:
+        diffusers_load_config['offload_state_dict'] = True
+        diffusers_load_config['offload_folder'] = paths.temp_dir
     if revision is not None:
         diffusers_load_config['revision'] = revision
-    if shared.opts.diffusers_model_load_variant != 'default':
+    if shared.opts.diffusers_model_load_variant != 'default' and len(shared.opts.diffusers_model_load_variant) > 0:
         diffusers_load_config['variant'] = shared.opts.diffusers_model_load_variant
     if shared.opts.diffusers_pipeline == 'Custom Diffusers Pipeline' and len(shared.opts.custom_diffusers_pipeline) > 0:
         log.debug(f'Model pipeline: pipeline="{shared.opts.custom_diffusers_pipeline}"')
@@ -930,13 +1003,9 @@ def load_diffuser(checkpoint_info: CheckpointInfo | None = None, op='model', rev
         if shared.opts.offline_mode:
             log.info(f'Load {op}: offline=True')
             diffusers_load_config["local_files_only"] = True
-            os.environ['HF_HUB_OFFLINE'] = '1'
-        else:
-            os.environ.pop('HF_HUB_OFFLINE', None)
-            os.unsetenv('HF_HUB_OFFLINE')
 
         # detect pipeline
-        pipeline, model_type = sd_detect.detect_pipeline(checkpoint_info.path, op)
+        pipeline, model_type = sd_detect.detect_pipeline(checkpoint_info, op)
         set_huggingface_options()
 
         # preload vae so it can be used as param
@@ -983,6 +1052,17 @@ def load_diffuser(checkpoint_info: CheckpointInfo | None = None, op='model', rev
             log.error(f'Load {op}: name="{checkpoint_info.name if checkpoint_info is not None else None}" not loaded')
             return
 
+        # a family loader that returns None falls through to the generic folder loader, and for a modular pipeline that
+        # yields an object holding nothing but its from_config helpers, since a modular load registers the fetched
+        # components empty until load_components runs. it reports as a loaded model and then fails on the first
+        # component something reaches, far from the cause
+        specs = getattr(sd_model, '_component_specs', None) # pylint: disable=protected-access
+        if isinstance(specs, dict):
+            fetched = [name for name, spec in specs.items() if getattr(spec, 'default_creation_method', None) == 'from_pretrained']
+            if len(fetched) > 0 and all(getattr(sd_model, name, None) is None for name in fetched):
+                log.error(f'Load {op}: name="{checkpoint_info.name if checkpoint_info is not None else None}" cls={sd_model.__class__.__name__} no components loaded')
+                return
+
         set_overrides(sd_model, checkpoint_info, model_type)
         set_defaults(sd_model, checkpoint_info)
 
@@ -1004,6 +1084,12 @@ def load_diffuser(checkpoint_info: CheckpointInfo | None = None, op='model', rev
         if debug_load:
             log.trace(f'Model components: {list(get_signature(sd_model).values())}')
 
+        from modules import modular
+        if modular.is_compatible(shared.sd_model):
+            modular_pipe = modular.convert_to_modular(shared.sd_model)
+            if modular_pipe is not None:
+                shared.sd_model = modular_pipe
+
         from modules import textual_inversion
         sd_model.embedding_db = textual_inversion.EmbeddingDatabase()
         sd_model.embedding_db.add_embedding_dir(shared.opts.embeddings_dir)
@@ -1024,12 +1110,8 @@ def load_diffuser(checkpoint_info: CheckpointInfo | None = None, op='model', rev
         if op == 'model' and not (os.path.isdir(checkpoint_info.path) or checkpoint_info.type == 'huggingface'):
             if getattr(shared.sd_model, 'sd_checkpoint_info', None) is not None and vae_file is not None:
                 sd_vae.apply_vae_config(shared.sd_model.sd_checkpoint_info.filename, vae_file, sd_model)
-        if op == 'refiner' and shared.opts.diffusers_move_refiner:
-            log.debug('Moving refiner model to CPU')
-            move_model(sd_model, devices.cpu)
-        else:
-            move_model(sd_model, devices.device)
-        timer.load.record("move")
+        # move_model(sd_model, devices.device)
+        timer.load.record("offload")
 
     except Exception as e:
         log.error(f"Load {op}: {e}")
@@ -1038,6 +1120,8 @@ def load_diffuser(checkpoint_info: CheckpointInfo | None = None, op='model', rev
     try:
         if shared.opts.ipex_optimize:
             sd_model = sd_models_compile.ipex_optimize(sd_model)
+        if shared.cmd_opts.use_openvino or devices.backend == 'openvino':
+            sd_models_compile.set_openvino_overrides()
 
         if (shared.opts.cuda_compile_backend != 'none') and len(shared.opts.cuda_compile) > 0:
             if 'components' in shared.opts.cuda_compile_options:
@@ -1059,10 +1143,10 @@ def load_diffuser(checkpoint_info: CheckpointInfo | None = None, op='model', rev
                     if hasattr(sd_model, "vae"):
                         sd_model.vae = sd_models_compile.compile_diffusers(sd_model.vae, apply_to_components=False)
 
-        timer.load.record("compile")
     except Exception as e:
         log.error(f"Compile {op}: {e}")
         errors.display(e, "Compile")
+    timer.load.record("compile")
 
     if shared.opts.diffusers_offload_mode != 'balanced':
         devices.torch_gc(force=True, reason='load')
@@ -1074,10 +1158,12 @@ def load_diffuser(checkpoint_info: CheckpointInfo | None = None, op='model', rev
         from modules import modelstats
         modelstats.analyze()
 
-    log.info(f"Load {op}: family={shared.sd_model_type} time={timer.load.dct()} native={get_native(sd_model)} memory={memory_stats()}")
-
     from modules.platform import cleanup
     cleanup()
+    timer.load.record('post')
+
+    log.info(f'Model capabilities: {shared.sd_model_capabilities}')
+    log.info(f"Load {op}: type={shared.sd_model_type} time={timer.load.dct()} memory={memory_stats()}")
 
     shared.opts.save(silent=True)
 
@@ -1090,22 +1176,86 @@ class DiffusersTaskType(Enum):
     MODULAR = 5
 
 
-def get_diffusers_task(pipe: diffusers.DiffusionPipeline) -> DiffusersTaskType:
-    cls = pipe.__class__.__name__
-    if cls in i2i_pipes: # special case
+def get_class_task(cls: type) -> DiffusersTaskType:
+    name = cls.__name__
+    if name in i2i_pipes: # special case
         return DiffusersTaskType.IMAGE_2_IMAGE
-    elif 'ImageToVideo' in cls or cls in ['LTXConditionPipeline', 'StableVideoDiffusionPipeline']: # i2v pipelines
+    elif 'ImageToVideo' in name or name in ['LTXConditionPipeline', 'StableVideoDiffusionPipeline']: # i2v pipelines
         return DiffusersTaskType.IMAGE_2_IMAGE
-    elif 'Instruct' in cls:
+    elif 'Instruct' in name:
         return DiffusersTaskType.INSTRUCT
-    elif 'Modular' in cls:
+    elif 'Modular' in name:
         return DiffusersTaskType.MODULAR
-    elif pipe.__class__ in diffusers.pipelines.auto_pipeline.AUTO_IMAGE2IMAGE_PIPELINES_MAPPING.values():
+    elif cls in diffusers.pipelines.auto_pipeline.AUTO_IMAGE2IMAGE_PIPELINES_MAPPING.values():
         return DiffusersTaskType.IMAGE_2_IMAGE
-    elif pipe.__class__ in diffusers.pipelines.auto_pipeline.AUTO_INPAINT_PIPELINES_MAPPING.values():
+    elif cls in diffusers.pipelines.auto_pipeline.AUTO_INPAINT_PIPELINES_MAPPING.values():
         return DiffusersTaskType.INPAINTING
     else:
         return DiffusersTaskType.TEXT_2_IMAGE
+
+
+def get_diffusers_task(pipe: diffusers.DiffusionPipeline) -> DiffusersTaskType:
+    task_type = getattr(pipe, 'sdnext_task_type', None)
+    if task_type is not None:
+        return task_type
+    return get_class_task(pipe.__class__)
+
+
+def get_task_mapping(task_type: DiffusersTaskType):
+    mappings = {
+        DiffusersTaskType.TEXT_2_IMAGE: diffusers.pipelines.auto_pipeline.AUTO_TEXT2IMAGE_PIPELINES_MAPPING,
+        DiffusersTaskType.IMAGE_2_IMAGE: diffusers.pipelines.auto_pipeline.AUTO_IMAGE2IMAGE_PIPELINES_MAPPING,
+        DiffusersTaskType.INPAINTING: diffusers.pipelines.auto_pipeline.AUTO_INPAINT_PIPELINES_MAPPING,
+    }
+    return mappings.get(task_type)
+
+
+def pipe_serves_task(pipe: diffusers.DiffusionPipeline, task_type: DiffusersTaskType) -> bool:
+    """True when the pipeline class is registered for the task in the diffusers auto-pipeline tables."""
+    mapping = get_task_mapping(task_type)
+    return mapping is not None and pipe.__class__ in mapping.values()
+
+
+def get_task_class(pipe: diffusers.DiffusionPipeline, task_type: DiffusersTaskType) -> type:
+    """Class set_diffuser_pipe leaves the pipeline in for the task, by its decision order and without switching."""
+    cls = pipe.__class__
+    name = cls.__name__
+    if get_class_task(cls) in (task_type, DiffusersTaskType.MODULAR) or pipe_serves_task(pipe, task_type):
+        return cls
+    if (name in pipe_switch_task_exclude) or ('Video' in name) or ('Onnx' in name):
+        return cls
+    mapping = get_task_mapping(task_type)
+    if mapping is None:
+        return cls
+    if task_type in (DiffusersTaskType.IMAGE_2_IMAGE, DiffusersTaskType.INPAINTING): # set_diffuser_pipe resets these to their parent first
+        name = {'StableDiffusionPAGPipeline': 'StableDiffusionPipeline', 'StableDiffusionXLPAGPipeline': 'StableDiffusionXLPipeline'}.get(name, name)
+    return diffusers.pipelines.auto_pipeline._get_task_class(mapping, name, throw_error_if_not_exist=False) or cls # pylint: disable=protected-access
+
+
+def get_max_condition_images(pipe: diffusers.DiffusionPipeline | None = None) -> int:
+    """Condition images the pipeline takes per prompt, 0 when undeclared; any declaration means the request sets the output size."""
+    if pipe is None:
+        pipe = shared.sd_model
+    return int(getattr(pipe, 'max_condition_images', 0) or 0)
+
+
+def get_condition_image_rule(pipe: diffusers.DiffusionPipeline | None = None) -> dict:
+    """Size the pipeline resamples each condition image to, as data; rule None when it declares none."""
+    if pipe is None:
+        pipe = shared.sd_model
+    return getattr(pipe, 'condition_image_rule', None) or {'rule': None}
+
+
+def takes_condition_set(pipe: diffusers.DiffusionPipeline | None = None) -> bool:
+    """True when an image list is one set of condition images shared by every prompt, not one image per sample."""
+    return get_max_condition_images(pipe) > 1
+
+
+def takes_single_prompt(pipe: diffusers.DiffusionPipeline | None = None) -> bool:
+    """True when the pipeline encodes one prompt per call and batches through num_images_per_prompt."""
+    if pipe is None:
+        pipe = shared.sd_model
+    return bool(getattr(pipe, 'single_prompt', False))
 
 
 def switch_pipe(cls: type[diffusers.DiffusionPipeline] | str, pipeline: diffusers.DiffusionPipeline | None = None, force = False, args: dict | None = None):
@@ -1218,7 +1368,7 @@ def switch_pipe(cls: type[diffusers.DiffusionPipeline] | str, pipeline: diffuser
 
 
 def clean_diffuser_pipe(pipe):
-    if pipe is not None and shared.sd_model_type == 'sdxl' and hasattr(pipe, 'config') and 'requires_aesthetics_score' in pipe.config and hasattr(pipe, '_internal_dict'):
+    if (pipe is not None) and (shared.sd_model_type == 'sdxl') and hasattr(pipe, 'config') and ('requires_aesthetics_score' in pipe.config) and hasattr(pipe, '_internal_dict'):
         debug_process(f'Pipeline clean: {pipe.__class__.__name__}')
         # diffusers adds requires_aesthetics_score with img2img and complains if requires_aesthetics_score exist in txt2img
         internal_dict = dict(pipe._internal_dict) # pylint: disable=protected-access
@@ -1228,8 +1378,10 @@ def clean_diffuser_pipe(pipe):
 
 
 def copy_diffuser_options(new_pipe, orig_pipe):
+    # every pipeline has these attributes
     new_pipe.sd_checkpoint_info = getattr(orig_pipe, 'sd_checkpoint_info', None)
     new_pipe.sd_model_checkpoint = getattr(orig_pipe, 'sd_model_checkpoint', None)
+    # optional
     new_pipe.embedding_db = getattr(orig_pipe, 'embedding_db', None)
     new_pipe.loaded_loras = getattr(orig_pipe, 'loaded_loras', {})
     new_pipe.sd_model_hash = getattr(orig_pipe, 'sd_model_hash', None)
@@ -1240,7 +1392,13 @@ def copy_diffuser_options(new_pipe, orig_pipe):
     new_pipe.feature_extractor = getattr(orig_pipe, 'feature_extractor', None)
     new_pipe.mask_processor = getattr(orig_pipe, 'mask_processor', None)
     new_pipe.restore_pipeline = getattr(orig_pipe, 'restore_pipeline', None)
-    new_pipe.is_sdxl = getattr(orig_pipe, 'is_sdxl', False) # a1111 compatibility item
+    new_pipe.max_condition_images = getattr(orig_pipe, 'max_condition_images', None)
+    new_pipe.single_prompt = getattr(orig_pipe, 'single_prompt', None)
+    new_pipe.condition_image_rule = getattr(orig_pipe, 'condition_image_rule', None)
+    new_pipe.patch_size = getattr(orig_pipe, 'patch_size', None)
+    new_pipe.custom_unpack_latents = getattr(orig_pipe, 'custom_unpack_latents', None)
+    # a1111 compatibility item
+    new_pipe.is_sdxl = getattr(orig_pipe, 'is_sdxl', False)
     new_pipe.is_sd2 = getattr(orig_pipe, 'is_sd2', False)
     new_pipe.is_sd1 = getattr(orig_pipe, 'is_sd1', True)
     add_noise_pred_to_diffusers_callback(new_pipe)
@@ -1268,6 +1426,10 @@ def backup_pipe_components(pipe):
         'mask_processor': getattr(pipe, "mask_processor", None),
         'restore_pipeline': getattr(pipe, "restore_pipeline", None),
         'task_args': getattr(pipe, "task_args", None),
+        'patch_size': getattr(pipe, "patch_size", None),
+        'max_condition_images': getattr(pipe, "max_condition_images", None),
+        'single_prompt': getattr(pipe, "single_prompt", None),
+        'condition_image_rule': getattr(pipe, "condition_image_rule", None),
         'hijack_prompt': hasattr(pipe, "orig_encode_prompt"),
         'hijack_vae': hasattr(pipe, "vae") and hasattr(pipe.vae, "orig_decode")
     }
@@ -1295,6 +1457,14 @@ def restore_pipe_components(pipe, components):
         pipe.restore_pipeline = components['restore_pipeline']
     if components['task_args'] is not None:
         pipe.task_args = components['task_args']
+    if components['patch_size'] is not None:
+        pipe.patch_size = components['patch_size']
+    if components['max_condition_images'] is not None:
+        pipe.max_condition_images = components['max_condition_images']
+    if components['single_prompt'] is not None:
+        pipe.single_prompt = components['single_prompt']
+    if components['condition_image_rule'] is not None:
+        pipe.condition_image_rule = components['condition_image_rule']
     if components['hijack_prompt']:
         sd_hijack_te.init_hijack(pipe)
     if components['hijack_vae'] or hasattr(pipe, 'vae'):
@@ -1314,6 +1484,10 @@ def set_diffuser_pipe(pipe, new_pipe_type):
         del pipe.no_task_switch
         return pipe
     if get_diffusers_task(pipe) == new_pipe_type:
+        return pipe
+    if pipe_serves_task(pipe, new_pipe_type): # a class registered for several tasks classifies as one of them
+        if hasattr(pipe, 'sdnext_task_type'):
+            pipe.sdnext_task_type = new_pipe_type
         return pipe
 
     if get_diffusers_task(pipe) == DiffusersTaskType.MODULAR:
@@ -1395,9 +1569,9 @@ def set_diffuser_pipe(pipe, new_pipe_type):
         add_noise_pred_to_diffusers_callback(new_pipe.pipe)
 
     fn = f'{sys._getframe(2).f_code.co_name}:{sys._getframe(1).f_code.co_name}' # pylint: disable=protected-access
-    log.debug(f"Pipeline class change: source={cls} target={new_pipe.__class__.__name__} device={pipe.device} fn={fn}") # pylint: disable=protected-access
+    log.debug(f"Pipeline class change: source={cls} target={new_pipe.__class__.__name__} fn={fn}") # pylint: disable=protected-access
 
-    if shared.opts.diffusers_offload_mode == 'none':
+    if shared.opts.diffusers_offload_mode == 'none' and hasattr(pipe, 'device'):
         move_model(new_pipe, pipe.device)
     else:
         set_diffuser_offload(new_pipe, op='model')
@@ -1430,7 +1604,7 @@ def add_noise_pred_to_diffusers_callback(pipe):
 
 
 def get_native(pipe: diffusers.DiffusionPipeline):
-    if hasattr(pipe, "vae") and hasattr(pipe.vae.config, "sample_size"):
+    if hasattr(pipe, "vae") and hasattr(pipe.vae, "config") and hasattr(pipe.vae.config, "sample_size"):
         size = pipe.vae.config.sample_size # Stable Diffusion
     elif hasattr(pipe, "movq") and hasattr(pipe.movq.config, "sample_size"):
         size = pipe.movq.config.sample_size # Kandinsky
@@ -1504,7 +1678,7 @@ def reload_model_weights(sd_model=None, info: CheckpointInfo | None = None, op='
     jobid = shared.state.begin('Load model')
     if sd_model is None:
         sd_model = model_data.sd_model if op == 'model' or op == 'dict' else model_data.sd_refiner
-    loaded_ckpt = getattr(sd_model, 'sd_checkpoint_info', None) if sd_model is not None else None
+    loaded_ckpt: CheckpointInfo | None = getattr(sd_model, 'sd_checkpoint_info', None) if sd_model is not None else None
     changed_checkpoint = loaded_ckpt is None or checkpoint_info is None or loaded_ckpt.filename != checkpoint_info.filename
     reset_unet = shared.opts.sd_unet not in (None, 'Default', 'None')
     reset_unet_secondary = shared.opts.sd_unet_secondary not in (None, 'Default', 'None')
@@ -1514,8 +1688,8 @@ def reload_model_weights(sd_model=None, info: CheckpointInfo | None = None, op='
         # concrete class but detect as generic DiffusionPipeline, so a class compare would falsely reset
         # across same-arch checkpoints (Base vs Turbo). detect both sides so the comparison is symmetric.
         try:
-            _, new_type = sd_detect.detect_pipeline(checkpoint_info.path, op)
-            _, old_type = sd_detect.detect_pipeline(loaded_ckpt.path, op) if loaded_ckpt is not None else (None, None)
+            _, new_type = sd_detect.detect_pipeline(checkpoint_info, op)
+            _, old_type = sd_detect.detect_pipeline(loaded_ckpt, op) if loaded_ckpt is not None else (None, None)
         except Exception:
             new_type = old_type = None
         if new_type is not None and old_type is not None and new_type != old_type: # architecture changed: custom components no longer fit
@@ -1543,7 +1717,6 @@ def reload_model_weights(sd_model=None, info: CheckpointInfo | None = None, op='
         unload_model_weights(op=op)
         sd_model = None
     timer.load = timer.Timer()
-    # TODO model load: implement model in-memory caching
     timer.load.record("config")
     if sd_model is None or force:
         sd_model = None
@@ -1560,33 +1733,42 @@ def reload_model_weights(sd_model=None, info: CheckpointInfo | None = None, op='
 
 
 def clear_caches(full: bool = False):
-    from modules import prompt_parser_diffusers, memstats, sd_offload
+    from modules import prompt_parser_diffusers, memstats, sd_offload_state
     from modules.lora import lora_common, lora_load
     prompt_parser_diffusers.cache.clear()
+    sd_hijack_te.prompt_cache.cache.clear()
     memstats.reset_stats()
     lora_common.loaded_networks.clear()
     lora_common.previously_loaded_networks.clear()
     lora_load.lora_cache.clear()
+    fn = f'{sys._getframe(2).f_code.co_name}:{sys._getframe(1).f_code.co_name}' # pylint: disable=protected-access
+    log.debug(f'Cache clear: full={full} fn={fn}')
     if full:
-        log.debug('Cache clear')
-        sd_offload.offload_hook_instance = None
+        sd_offload_state.offload_hook_instance = None
 
 
 @_with_reload_lock
 def unload_model_weights(op='model'):
     fn = f'{sys._getframe(2).f_code.co_name}:{sys._getframe(1).f_code.co_name}' # pylint: disable=protected-access
-    clear_caches(full=True)
+    if model_data.sd_model or model_data.sd_refiner:
+        clear_caches(full=True)
+        devices.torch_reset()
     if shared.compiled_model_state is not None:
         shared.compiled_model_state.compiled_cache.clear()
         shared.compiled_model_state.req_cache.clear()
         shared.compiled_model_state.partitioned_modules.clear()
+        # shared.compiled_model_state = None
     if (op == 'model' or op == 'dict') and model_data.sd_model:
         log.debug(f'Current {op}: {memory_stats()}')
         if not ('Model' in shared.opts.cuda_compile and (shared.opts.cuda_compile_backend == "openvino_fx" or shared.opts.cuda_compile_backend == "openvino")):
             disable_offload(model_data.sd_model)
             move_model(model_data.sd_model, 'meta')
         model_data.sd_model = None
+        from sdnq.common import reset_compile_caches
+        reset_compile_caches() # dead compiled-dequant graphs and their lifetime recompile counters otherwise accumulate across switches
         devices.torch_gc(force=True, reason='unload')
+        from modules.platform import trim
+        trim()
         log.debug(f'Unload {op}: {memory_stats()} fn={fn}')
     elif (op == 'refiner') and model_data.sd_refiner:
         log.debug(f'Current {op}: {memory_stats()}')
@@ -1594,32 +1776,38 @@ def unload_model_weights(op='model'):
         move_model(model_data.sd_refiner, 'meta')
         model_data.sd_refiner = None
         devices.torch_gc(force=True, reason='unload')
+        from modules.platform import trim
+        trim()
         log.debug(f'Unload {op}: {memory_stats()}  fn={fn}')
 
 
-def hf_auth_check(checkpoint_info: CheckpointInfo, force:bool=False):
+def hf_auth_check(checkpoint_info: CheckpointInfo | str, force:bool=False):
     if shared.opts.offline_mode:
         log.info('Offline mode: skipping auth check')
         return False
     login = None
     if not force:
         try:
-            if (checkpoint_info.path.endswith('.safetensors') and os.path.isfile(checkpoint_info.path)): # skip check for single-file safetensors models
+            fn = checkpoint_info.path if isinstance(checkpoint_info, CheckpointInfo) else checkpoint_info
+            if (fn.endswith('.safetensors') and os.path.isfile(fn)): # skip check for single-file safetensors models
                 return True
-            if (os.path.exists(checkpoint_info.path) and os.path.isdir(checkpoint_info.path) and os.path.isfile(os.path.join(checkpoint_info.path, 'model_index.json'))): # skip check for local diffusers folders
+            if os.path.exists(fn) and os.path.isdir(fn) and any(os.path.isfile(os.path.join(fn, f)) for f in ('model_index.json', 'modular_model_index.json')): # skip check for local diffusers folders
                 return True
         except Exception:
             pass
-    repo_id = path_to_repo(checkpoint_info)
+    repo_id = path_to_repo(checkpoint_info) # already handles str or CheckpointInfo
     if repo_id is None or '/' not in repo_id:
         # log.warning(f'Auth: repo="{repo_id}" invalid repo id')
         return False
+    auth_ok = False
     try:
         login = modelloader.hf_login()
-        return hf.auth_check(repo_id)
+        token = sd_hijack_hfhub.resolve_token()
+        hf.auth_check(repo_id, write=False, token=token)
+        auth_ok = True
     except Exception as e:
-        log.error(f'Auth: repo="{repo_id}" login={login} {e}')
-        return False
+        log.error(f'Auth: repo="{repo_id}" login={login} auth={auth_ok} {e}')
+    return auth_ok
 
 
 def save_model(name: str, path: str | None = None, shard: str = "5GB", overwrite = False):
@@ -1629,7 +1817,7 @@ def save_model(name: str, path: str | None = None, shard: str = "5GB", overwrite
     if not shared.sd_loaded:
         log.error('Save model: model not loaded')
         return 'Model not loaded'
-    from modules.sdnq import save_sdnq_model
+    from sdnq import save_sdnq_model
     if path is None:
         path = shared.opts.diffusers_dir
     model_name = os.path.join(path.strip(), name.strip())
@@ -1645,6 +1833,9 @@ def save_model(name: str, path: str | None = None, shard: str = "5GB", overwrite
     try:
         t0 = time.time()
         log.info(f'Save model: path="{model_name}" cls={shared.sd_model.__class__.__name__} start')
+        if hasattr(shared.sd_model, '_component_specs'): # modular pipeline: the saved index must reference the destination folder, not the source repos; save_sdnq_model lives in the sdnq submodule and does not pass this flag
+            import functools
+            shared.sd_model.save_pretrained = functools.partial(shared.sd_model.save_pretrained, overwrite_modular_index=True)
         save_sdnq_model(
             model=shared.sd_model,
             model_path=model_name,
@@ -1658,6 +1849,9 @@ def save_model(name: str, path: str | None = None, shard: str = "5GB", overwrite
         log.error(f'Save model: path="{model_name}" {e}')
         errors.display(e, 'Save model')
         return f'Error: {e}'
+    finally:
+        if 'save_pretrained' in vars(shared.sd_model):
+            del shared.sd_model.save_pretrained # drop the instance shadow, restoring the class method
 
 
 def list_hfcache():
@@ -1668,3 +1862,10 @@ def list_hfcache():
         checkpoint = CheckpointInfo(filename=f.path, name=path_to_repo(f.name), model_type='hfcache')
         checkpoints.append(checkpoint)
     return checkpoints
+
+
+def warn_group_offload(min_vram: int = 0):
+    vram = gpu_stats()
+    vram = round(vram['total'] if "total" in vram else 0)
+    if (0 < vram < min_vram) and (shared.opts.diffusers_offload_mode in ['none', 'balanced', 'model']):
+        log.warning(f'Load model: vram={vram} min={min_vram} offload={shared.opts.diffusers_offload_mode} recommended=group reason="insufficient vram"')

@@ -2759,15 +2759,15 @@ var require_jquery = __commonJS({
       function returnFalse() {
         return false;
       }
-      function on(elem, types, selector, data, fn, one) {
+      function on(elem, types2, selector, data, fn, one) {
         var origFn, type;
-        if (typeof types === "object") {
+        if (typeof types2 === "object") {
           if (typeof selector !== "string") {
             data = data || selector;
             selector = void 0;
           }
-          for (type in types) {
-            on(elem, type, selector, data, types[type], one);
+          for (type in types2) {
+            on(elem, type, selector, data, types2[type], one);
           }
           return elem;
         }
@@ -2798,11 +2798,11 @@ var require_jquery = __commonJS({
           fn.guid = origFn.guid || (origFn.guid = jQuery3.guid++);
         }
         return elem.each(function() {
-          jQuery3.event.add(this, types, fn, data, selector);
+          jQuery3.event.add(this, types2, fn, data, selector);
         });
       }
       jQuery3.event = {
-        add: function(elem, types, handler, data, selector) {
+        add: function(elem, types2, handler, data, selector) {
           var handleObjIn, eventHandle, tmp, events, t, handleObj, special, handlers, type, namespaces, origType, elemData = dataPriv.get(elem);
           if (!acceptData(elem)) {
             return;
@@ -2826,10 +2826,10 @@ var require_jquery = __commonJS({
               return typeof jQuery3 !== "undefined" && jQuery3.event.triggered !== e.type ? jQuery3.event.dispatch.apply(elem, arguments) : void 0;
             };
           }
-          types = (types || "").match(rnothtmlwhite) || [""];
-          t = types.length;
+          types2 = (types2 || "").match(rnothtmlwhite) || [""];
+          t = types2.length;
           while (t--) {
-            tmp = rtypenamespace.exec(types[t]) || [];
+            tmp = rtypenamespace.exec(types2[t]) || [];
             type = origType = tmp[1];
             namespaces = (tmp[2] || "").split(".").sort();
             if (!type) {
@@ -2871,20 +2871,20 @@ var require_jquery = __commonJS({
           }
         },
         // Detach an event or set of events from an element
-        remove: function(elem, types, handler, selector, mappedTypes) {
+        remove: function(elem, types2, handler, selector, mappedTypes) {
           var j, origCount, tmp, events, t, handleObj, special, handlers, type, namespaces, origType, elemData = dataPriv.hasData(elem) && dataPriv.get(elem);
           if (!elemData || !(events = elemData.events)) {
             return;
           }
-          types = (types || "").match(rnothtmlwhite) || [""];
-          t = types.length;
+          types2 = (types2 || "").match(rnothtmlwhite) || [""];
+          t = types2.length;
           while (t--) {
-            tmp = rtypenamespace.exec(types[t]) || [];
+            tmp = rtypenamespace.exec(types2[t]) || [];
             type = origType = tmp[1];
             namespaces = (tmp[2] || "").split(".").sort();
             if (!type) {
               for (type in events) {
-                jQuery3.event.remove(elem, type + types[t], handler, selector, true);
+                jQuery3.event.remove(elem, type + types2[t], handler, selector, true);
               }
               continue;
             }
@@ -3234,26 +3234,26 @@ var require_jquery = __commonJS({
         };
       });
       jQuery3.fn.extend({
-        on: function(types, selector, data, fn) {
-          return on(this, types, selector, data, fn);
+        on: function(types2, selector, data, fn) {
+          return on(this, types2, selector, data, fn);
         },
-        one: function(types, selector, data, fn) {
-          return on(this, types, selector, data, fn, 1);
+        one: function(types2, selector, data, fn) {
+          return on(this, types2, selector, data, fn, 1);
         },
-        off: function(types, selector, fn) {
+        off: function(types2, selector, fn) {
           var handleObj, type;
-          if (types && types.preventDefault && types.handleObj) {
-            handleObj = types.handleObj;
-            jQuery3(types.delegateTarget).off(
+          if (types2 && types2.preventDefault && types2.handleObj) {
+            handleObj = types2.handleObj;
+            jQuery3(types2.delegateTarget).off(
               handleObj.namespace ? handleObj.origType + "." + handleObj.namespace : handleObj.origType,
               handleObj.selector,
               handleObj.handler
             );
             return this;
           }
-          if (typeof types === "object") {
-            for (type in types) {
-              this.off(type, selector, types[type]);
+          if (typeof types2 === "object") {
+            for (type in types2) {
+              this.off(type, selector, types2[type]);
             }
             return this;
           }
@@ -3265,7 +3265,7 @@ var require_jquery = __commonJS({
             fn = returnFalse;
           }
           return this.each(function() {
-            jQuery3.event.remove(this, types, fn, selector);
+            jQuery3.event.remove(this, types2, fn, selector);
           });
         }
       });
@@ -5823,17 +5823,17 @@ var require_jquery = __commonJS({
         };
       });
       jQuery3.fn.extend({
-        bind: function(types, data, fn) {
-          return this.on(types, null, data, fn);
+        bind: function(types2, data, fn) {
+          return this.on(types2, null, data, fn);
         },
-        unbind: function(types, fn) {
-          return this.off(types, null, fn);
+        unbind: function(types2, fn) {
+          return this.off(types2, null, fn);
         },
-        delegate: function(selector, types, data, fn) {
-          return this.on(types, selector, data, fn);
+        delegate: function(selector, types2, data, fn) {
+          return this.on(types2, selector, data, fn);
         },
-        undelegate: function(selector, types, fn) {
-          return arguments.length === 1 ? this.off(selector, "**") : this.off(types, selector || "**", fn);
+        undelegate: function(selector, types2, fn) {
+          return arguments.length === 1 ? this.off(selector, "**") : this.off(types2, selector || "**", fn);
         },
         hover: function(fnOver, fnOut) {
           return this.on("mouseenter", fnOver).on("mouseleave", fnOut || fnOver);
@@ -9796,6 +9796,7 @@ jquery_node_module_wrapper_default.isArray = Array.isArray;
 // ui/logger.ts
 window.logRingBuffer = [];
 window.logBufferDirty = false;
+var authEncoded;
 var logBuffer = (ts, type, msg) => {
   const maxLogLength = 8;
   window.logRingBuffer.push({ ts, type, msg });
@@ -9843,6 +9844,7 @@ var xhrInternal = async (xhrObj, data, handler, errorHandler, ignore = false, se
       if (errorHandler) errorHandler(xhrObj);
     }
   };
+  if (authEncoded) xhrObj.setRequestHeader("Authorization", `Basic ${authEncoded}`);
   xhrObj.setRequestHeader("Content-Type", "application/json");
   xhrObj.timeout = serverTimeout;
   xhrObj.ontimeout = () => err("xhr.ontimeout");
@@ -9874,6 +9876,12 @@ function xhrPost(url2, data, handler, errorHandler, ignore = false, serverTimeou
   xhr.open("POST", url2, true);
   xhrInternal(xhr, data, handler, errorHandler, ignore, serverTimeout);
 }
+var initLoggerAuth = (user2, token2) => {
+  if (user2 && token2) {
+    authEncoded = btoa(`${user2}:${token2}`);
+    log("initAuth", { user: user2 });
+  }
+};
 window.log = log;
 window.debug = debug;
 window.error = error;
@@ -9884,19 +9892,30 @@ window.xhrPost = xhrPost;
 var user;
 var token;
 var baseURL;
+var tokenPromise;
 async function getToken() {
   if (token === void 0 || user === void 0) {
-    const res = await fetch(`${window.subpath}/token`);
-    if (res.ok) {
-      const data = await res.json();
-      user = data.user;
-      token = data.token;
-      log("getToken", user);
+    if (!tokenPromise) {
+      tokenPromise = (async () => {
+        const res = await fetch(`${window.subpath}/token`);
+        if (res.ok) {
+          const data = await res.json();
+          user = data.user;
+          token = data.token;
+          log("getToken", { user });
+          initLoggerAuth(user, token);
+        }
+      })();
+    }
+    try {
+      await tokenPromise;
+    } finally {
+      tokenPromise = void 0;
     }
   }
   return { user, token };
 }
-async function authFetch(url2, options = {}) {
+async function authFetch2(url2, options = {}) {
   await getToken();
   if (user && token) {
     const encoded = btoa(`${user}:${token}`);
@@ -9919,7 +9938,7 @@ async function authFetch(url2, options = {}) {
   }
   return res;
 }
-window.authFetch = authFetch;
+window.authFetch = authFetch2;
 
 // ui/timers.ts
 var allTimers = [];
@@ -10025,7 +10044,7 @@ function executeCallbacks(queue, arg) {
       const t0 = performance.now();
       callback(arg);
       const t1 = performance.now();
-      if (t1 - t0 > 250) log("callbackSlow", callback.name || callback, `time=${Math.round(t1 - t0)}`);
+      if (t1 - t0 > 250) log("callbackSlow", { callback: callback.name || callback, time: Math.round(t1 - t0) });
       timer(callback.name || "anonymousCallback", t1 - t0);
     } catch (e) {
       error(`executeCallbacks: ${callback} ${e}`);
@@ -10042,6 +10061,7 @@ var ignoreElements = ["logMonitorData", "logWarnings", "logErrors", "tooltip-con
 var ignoreElementsSet = new Set(ignoreElements);
 var ignoreClasses = ["wrap"];
 var mutationTimer;
+var mutationTS;
 var validMutations = [];
 async function mutationCallback(mutations) {
   if (mutations.length <= 0) return;
@@ -10055,7 +10075,10 @@ async function mutationCallback(mutations) {
   if (validMutations.length < 1) return;
   if (mutationTimer) clearTimeout(mutationTimer);
   mutationTimer = setTimeout(async () => {
+    const ts = Date.now() - mutationTS;
+    if (!executedOnLoaded && ts > 1e3) log("onUiLoaded delayed", { ts, prompts: anyPromptExists() });
     if (!executedOnLoaded && anyPromptExists()) {
+      log("onUiLoaded", ts);
       executedOnLoaded = true;
       executeCallbacks(uiLoadedCallbacks);
     }
@@ -10074,6 +10097,7 @@ async function mutationCallback(mutations) {
 }
 document.addEventListener("DOMContentLoaded", () => {
   log("DOMContentLoaded");
+  mutationTS = Date.now();
   gradioObserver = new MutationObserver(mutationCallback);
   gradioObserver.observe(gradioApp(), { childList: true, subtree: true, attributes: false });
 });
@@ -10160,7 +10184,7 @@ async function initTableSorter() {
 async function deleteFile(filename) {
   if (!filename) return;
   if (!confirm(`Are you sure you want to delete the object - This action cannot be undone? Object: ${filename}`)) return;
-  const res = await authFetch(`${window.api}/delete-file?file=${encodeURIComponent(filename)}`, { method: "DELETE" });
+  const res = await authFetch2(`${window.api}/delete-file?file=${encodeURIComponent(filename)}`, { method: "DELETE" });
   if (!res || res.status !== 200) {
     error("FileDelete", { file: filename, status: res?.status, statusText: res?.statusText });
     return;
@@ -10316,6 +10340,54 @@ async function setupControlUI() {
 
 // ui/extraNetworks.ts
 var activePromptTextarea = {};
+var promptCursor = /* @__PURE__ */ new WeakMap();
+var insertOnlyPrompts = /* @__PURE__ */ new WeakSet();
+var isSeparator = (ch) => ch === void 0 || /[\s,]/.test(ch);
+var isLineSeparator = (ch) => ch !== void 0 && ch !== "\n" && /[\s,]/.test(ch);
+function setPromptCursor(textarea, pos) {
+  promptCursor.set(textarea, pos);
+  if (document.activeElement === textarea) textarea.setSelectionRange(pos, pos);
+}
+function snapToBoundary(value, pos) {
+  if (pos <= 0) return 0;
+  if (value.lastIndexOf("<", pos - 1) > value.lastIndexOf(">", pos - 1)) {
+    const close = value.indexOf(">", pos);
+    if (close !== -1) pos = close + 1;
+  }
+  while (pos < value.length && !isSeparator(value[pos - 1]) && !isSeparator(value[pos])) pos++;
+  return pos;
+}
+function insertAtCursor(textarea, text) {
+  const value = textarea.value;
+  const cursor = document.activeElement === textarea ? textarea.selectionStart : promptCursor.get(textarea);
+  const pos = snapToBoundary(value, Math.min(cursor ?? value.length, value.length));
+  let insert = pos === 0 || /\s/.test(value[pos - 1]) ? text.trimStart() : text;
+  if (!isSeparator(value[pos])) insert += " ";
+  textarea.value = value.slice(0, pos) + insert + value.slice(pos);
+  setPromptCursor(textarea, pos + insert.length);
+}
+function findStandalone(value, text) {
+  if (text.length === 0) return -1;
+  let idx = value.indexOf(text);
+  while (idx !== -1) {
+    if (isSeparator(value[idx - 1]) && isSeparator(value[idx + text.length])) return idx;
+    idx = value.indexOf(text, idx + 1);
+  }
+  return -1;
+}
+function removeAt(textarea, idx, length) {
+  const value = textarea.value;
+  let start = idx;
+  let end = idx + length;
+  while (isLineSeparator(value[start - 1])) start--;
+  while (isLineSeparator(value[end])) end++;
+  const lineStart = start === 0 || value[start - 1] === "\n";
+  const lineEnd = end === value.length || value[end] === "\n";
+  let joiner = "";
+  if (!lineStart && !lineEnd) joiner = (value.slice(start, idx) + value.slice(idx + length, end)).includes(",") ? ", " : " ";
+  textarea.value = value.slice(0, start) + joiner + value.slice(end);
+  setPromptCursor(textarea, start + joiner.length);
+}
 var selectedNetworks = {};
 var sortVal = -1;
 var totalCards = -1;
@@ -10388,13 +10460,15 @@ function readCardTags(el2, tags) {
     e.stopPropagation();
     const textarea = activePromptTextarea[getENActiveTab()];
     let new_prompt = textarea.value;
-    new_prompt = replaceOutsideBrackets(new_prompt, ` ${tag}`, "");
-    new_prompt = replaceOutsideBrackets(new_prompt, `${tag} `, "");
-    if (new_prompt === textarea.value) new_prompt += ` ${tag}`;
-    textarea.value = new_prompt;
+    if (!insertOnlyPrompts.has(textarea)) {
+      new_prompt = replaceOutsideBrackets(new_prompt, ` ${tag}`, "");
+      new_prompt = replaceOutsideBrackets(new_prompt, `${tag} `, "");
+    }
+    if (new_prompt === textarea.value) insertAtCursor(textarea, ` ${tag}`);
+    else textarea.value = new_prompt;
     updateInput(textarea);
   };
-  if (tags.length === 0) return;
+  if (!tags || tags.length === 0) return;
   const cardTags = tags.split("|");
   if (!cardTags || cardTags.length === 0) return;
   const tagsEl = el2.getElementsByClassName("tags")[0];
@@ -10553,12 +10627,12 @@ function sortExtraNetworks(fixed = "no") {
   }
   const desc = sortDesc[sortVal];
   const t1 = performance.now();
-  log("sortNetworks", { name: pagename, val: sortVal, order: desc, fixed: fixed === "fixed", items: num, time: Math.round(t1 - t0) });
+  log("sortNetworks", { page: pagename, key: sortVal, order: desc, items: num, time: Math.round(t1 - t0) });
   timer(`sortExtraNetworks:${desc}`, t1 - t0);
   return desc;
 }
 async function markSelectedCards(selected, page = "") {
-  log("markSelectedCards", selected, page);
+  log("markSelectedCards", { page, selected });
   selectedNetworks[page] = selected;
   gradioApp().querySelectorAll(".extra-network-cards .card").forEach((el2) => {
     if (page.length > 0 && el2.dataset.page !== page) return;
@@ -10578,10 +10652,11 @@ function extractLoraNames(prompt) {
 }
 function cardClicked(textToAdd) {
   const tabName = getENActiveTab();
-  log("cardClicked", tabName, textToAdd);
+  log("cardClicked", { tab: tabName, text: textToAdd });
   const textarea = activePromptTextarea[tabName];
-  if (textarea.value.indexOf(textToAdd) !== -1) textarea.value = textarea.value.replace(textToAdd, "");
-  else textarea.value += textToAdd;
+  const idx = insertOnlyPrompts.has(textarea) ? -1 : findStandalone(textarea.value, textToAdd.trim());
+  if (idx !== -1) removeAt(textarea, idx, textToAdd.trim().length);
+  else insertAtCursor(textarea, textToAdd);
   updateInput(textarea);
   markSelectedCards(extractLoraNames(textarea.value), "lora");
 }
@@ -10849,13 +10924,15 @@ async function setupExtraNetworks() {
   setupExtraNetworksForTab("img2img");
   setupExtraNetworksForTab("control");
   setupExtraNetworksForTab("video");
-  function registerPrompt(tabName, id) {
+  function registerPrompt(tabName, id, insertOnly = false) {
     const textarea = gradioApp().querySelector(`#${id} > label > textarea`);
     if (!textarea) return;
     if (!activePromptTextarea[tabName]) activePromptTextarea[tabName] = textarea;
     textarea.addEventListener("focus", () => {
       activePromptTextarea[tabName] = textarea;
     });
+    textarea.addEventListener("blur", () => promptCursor.set(textarea, textarea.selectionStart));
+    if (insertOnly) insertOnlyPrompts.add(textarea);
   }
   registerPrompt("txt2img", "txt2img_prompt");
   registerPrompt("txt2img", "txt2img_neg_prompt");
@@ -10863,6 +10940,12 @@ async function setupExtraNetworks() {
   registerPrompt("img2img", "img2img_neg_prompt");
   registerPrompt("control", "control_prompt");
   registerPrompt("control", "control_neg_prompt");
+  for (const tabName of ["txt2img", "img2img", "control"]) {
+    registerPrompt(tabName, `${tabName}_refiner_prompt`);
+    registerPrompt(tabName, `${tabName}_refiner_neg_prompt`);
+    registerPrompt(tabName, `${tabName}_detailer_prompt`, true);
+    registerPrompt(tabName, `${tabName}_detailer_negative`);
+  }
   registerPrompt("video", "video_prompt");
   registerPrompt("video", "video_neg_prompt");
   log("initNetworks", window.opts.extra_networks_card_size);
@@ -10983,15 +11066,24 @@ async function sendNotification() {
 // ui/progressBar.ts
 var lastState = {};
 var refreshInterval = 1e4;
-var progressTimeout = 180;
+var progressTimeout = 600;
 var startTimeout = 5;
+var progressTasks = /* @__PURE__ */ new Map();
 function setRefreshInterval() {
   refreshInterval = window.opts.live_preview_refresh_period || 500;
-  log("refreshInterval", { visibile: document.visibilityState, interval: refreshInterval });
+  log("refreshInterval", { visible: document.visibilityState, interval: refreshInterval });
   document.addEventListener("visibilitychange", () => {
     if (window.opts.live_preview_require_focus !== false && document.hidden) refreshInterval = Math.max(2500, window.opts.live_preview_refresh_period || 1e3);
     else refreshInterval = window.opts.live_preview_refresh_period || 1e3;
   });
+}
+function pad2(x) {
+  return x < 10 ? `0${x}` : x;
+}
+function formatTime(secs) {
+  if (secs > 3600) return `${pad2(Math.floor(secs / 60 / 60))}:${pad2(Math.floor(secs / 60) % 60)}:${pad2(Math.floor(secs) % 60)}`;
+  if (secs > 60) return `${pad2(Math.floor(secs / 60))}:${pad2(Math.floor(secs) % 60)}`;
+  return `${Math.floor(secs)}s`;
 }
 function checkPaused(state) {
   lastState.paused = state ? !state : !lastState.paused;
@@ -11005,9 +11097,9 @@ function checkPaused(state) {
   if (v_el) v_el.innerText = lastState.paused ? "Resume" : "Pause";
 }
 function setProgress(res) {
-  const elements = ["txt2img_generate", "img2img_generate", "extras_generate", "control_generate", "video_generate", "framepack_generate"];
+  const elements = ["txt2img_generate", "img2img_generate", "extras_generate", "control_generate", "video_generate", "framepack_generate", "ltx_generate", "minimax_generate", "chat_generate"];
   const progress = res?.progress || 0;
-  const job = res?.job || "";
+  const job = res?.textinfo || res?.job || "";
   let perc;
   let eta = "";
   if (job === "VAE") perc = "Decode";
@@ -11016,6 +11108,7 @@ function setProgress(res) {
     let sec = res?.eta || 0;
     if (res?.paused) eta = "Paused";
     else if (res?.completed || progress > 0.99) eta = "Finishing";
+    else if (job.startsWith("VAE") || job.startsWith("Load")) eta = "";
     else if (sec === 0) eta = "Start";
     else {
       const min = Math.floor(sec / 60);
@@ -11023,21 +11116,57 @@ function setProgress(res) {
       eta = min > 0 ? `${Math.round(min)}m ${Math.round(sec)}s` : `${Math.round(sec)}s`;
     }
   }
+  const elPerf = document.getElementById("control-performance");
+  let hint = "";
+  if (elPerf && res) {
+    const jobTxt = res.job && res.job !== "" ? ` | Job ${res.job}${res.textinfo ? `: ${res.textinfo}` : ""}` : "";
+    const batchTxt = res.batch > 0 ? ` | Batch ${res.batch}/${res.batches}` : "";
+    const stateTxt = res.queued ? "Queued" : res.paused ? "Paused" : res.completed ? "Completed" : res.active ? "Active" : "Idle";
+    const stepsTxt = res.step > 0 ? ` | Step ${res.step}/${res.steps}` : "";
+    const progressTxt = res.progress > 0 ? ` | Progress ${Math.round(100 * res.progress)}%` : "";
+    const etaTxt = res.eta > 0 ? ` | ETA ${formatTime(res.eta)}` : "";
+    const previewTxt = res.id_live_preview > 0 ? ` | Preview ${res.id_live_preview}` : "";
+    const elapsedTxt = res.job_time > 0 ? ` | Elapsed ${formatTime(Date.now() / 1e3 - res.job_time)}` : "";
+    const startedTxt = res.job_time > 0 ? ` | Started ${new Date(res.job_time * 1e3).toLocaleTimeString()}` : "";
+    hint = `\u23F1 State ${stateTxt} ${jobTxt} ${startedTxt} ${elapsedTxt} ${batchTxt} ${progressTxt} ${stepsTxt} ${etaTxt} ${previewTxt}`.replaceAll("  ", " ").trim();
+    elPerf.innerHTML = `<p>${hint}`;
+  }
   document.title = `SD.Next ${perc}`;
   for (const elId of elements) {
-    const el2 = document.getElementById(elId);
-    if (!el2) continue;
+    const el3 = document.getElementById(elId);
+    if (!el3) continue;
     const jobLabel = (res ? `${job} ${perc}${eta}` : "Generate").trim();
-    el2.innerText = jobLabel;
+    const label = elId === "chat_generate" ? el3.querySelector("span") : el3;
+    if (label) label.innerText = jobLabel;
+    el3.title = hint.length > 0 ? hint : jobLabel;
     if (!window.waitForUiReady) {
       const gradient = perc !== "" ? perc : "100%";
-      if (jobLabel === "Generate") el2.style.background = "var(--primary-500)";
+      if (jobLabel === "Generate") el3.style.background = "var(--primary-500)";
       else if (jobLabel.endsWith("Decode")) continue;
-      else if (jobLabel.endsWith("Start") || jobLabel.endsWith("Finishing")) el2.style.background = "var(--primary-800)";
-      else if (res && progress > 0 && progress < 1) el2.style.background = `linear-gradient(to right, var(--primary-500) 0%, var(--primary-800) ${gradient}, var(--neutral-700) ${gradient})`;
-      else el2.style.background = "var(--primary-500)";
+      else if (jobLabel.endsWith("Start") || jobLabel.endsWith("Finishing")) el3.style.background = "var(--primary-800)";
+      else if (res && progress > 0 && progress < 1) el3.style.background = `linear-gradient(to right, var(--primary-500) 0%, var(--primary-800) ${gradient}, var(--neutral-700) ${gradient})`;
+      else el3.style.background = "var(--primary-500)";
     }
   }
+  const el2 = document.getElementById("control-performance");
+  if (el2 && res) {
+    const jobTxt = res.job && res.job !== "" ? ` | Job ${res.job}${res.textinfo ? `: ${res.textinfo}` : ""}` : "";
+    const batchTxt = res.batch > 0 ? ` | Batch ${res.batch}/${res.batches}` : "";
+    const stateTxt = res.queued ? "Queued" : res.paused ? "Paused" : res.completed ? "Completed" : res.active ? "Active" : "Idle";
+    const stepsTxt = res.step > 0 ? ` | Step ${res.step}/${res.steps}` : "";
+    const progressTxt = res.progress > 0 ? ` | Progress ${Math.round(100 * res.progress)}%` : "";
+    const etaTxt = res.eta > 0 ? ` | ETA ${formatTime(res.eta)}` : "";
+    const previewTxt = res.id_live_preview > 0 ? ` | Preview ${res.id_live_preview}` : "";
+    const elapsedTxt = res.job_time > 0 ? ` | Elapsed ${formatTime(Date.now() / 1e3 - res.job_time)}` : "";
+    const startedTxt = res.job_time > 0 ? ` | Started ${new Date(res.job_time * 1e3).toLocaleTimeString()}` : "";
+    el2.innerHTML = `<p>\u23F1 State ${stateTxt} ${jobTxt} ${startedTxt} ${elapsedTxt} ${batchTxt} ${progressTxt} ${stepsTxt} ${etaTxt} ${previewTxt}</p>`.replaceAll("  ", " ").trim();
+  }
+}
+function renderTaskProgress() {
+  const states = Array.from(progressTasks.values()).filter(Boolean);
+  const active2 = states.find((state) => state.active);
+  const queued = states.find((state) => state.queued);
+  setProgress(active2 || queued || states.at(-1));
 }
 function requestInterrupt() {
   setProgress();
@@ -11047,14 +11176,19 @@ function randomId() {
 }
 function requestProgress(id_task = "undefined", progressEl = null, galleryEl = null, atEnd = null, onProgress = null, once = false) {
   if (id_task) localStorage.setItem("task", id_task);
+  const progressKey = {};
+  progressTasks.set(progressKey, null);
+  let stopped = false;
   let hasStarted = false;
   let dateStart = Date.now();
   let prevProgress = null;
   const parentGallery = galleryEl ? galleryEl.parentNode : null;
+  const initialGalleryImages = Array.from(galleryEl?.querySelectorAll("img") || []).map((image) => image.src);
   let livePreview;
   let img;
   const initLivePreview = () => {
     if (!parentGallery) return;
+    debug("initLivePreview", { el: galleryEl, parent: parentGallery });
     const footers = Array.from(gradioApp().querySelectorAll(".gallery_footer"));
     for (const footer of footers) {
       if (footer.id !== "gallery_footer") footer.style.display = "none";
@@ -11071,29 +11205,34 @@ function requestProgress(id_task = "undefined", progressEl = null, galleryEl = n
     livePreview.appendChild(img);
     img.onload = () => {
       img.style.width = `min(100%, max(${img.naturalWidth}px, 512px))`;
-      parentGallery.style.minHeight = `min(82vh, ${img.naturalHeight}px)`;
-      parentGallery.style.maxHeight = `min(82vh, ${img.naturalHeight}px)`;
-      parentGallery.style.overflow = "hidden";
+      const anchored = livePreview.parentElement === parentGallery;
+      if (anchored) {
+        parentGallery.style.overflow = "hidden";
+      }
     };
   };
-  const removeLivePreview = (ok2 = false) => {
+  const removeLivePreview = (useImage = false) => {
+    if (stopped) return;
+    stopped = true;
+    progressTasks.delete(progressKey);
     debug("taskEnd:", id_task);
-    localStorage.removeItem("task");
-    setProgress();
+    if (localStorage.getItem("task") === id_task) localStorage.removeItem("task");
+    renderTaskProgress();
     const footers = Array.from(gradioApp().querySelectorAll(".gallery_footer"));
     for (const footer of footers) footer.style.display = "flex";
     const galleries = Array.from(gradioApp().querySelectorAll(".gallery_main"));
     for (const gallery of galleries) gallery.style.display = "flex";
     try {
       if (parentGallery && livePreview) {
-        if (ok2) {
-          const previewImg = gradioApp().querySelector("#livePreviewImage");
-          const galleryImg = gradioApp().querySelector("#control_gallery img");
-          if (previewImg?.src && galleryImg) galleryImg.src = previewImg.src;
+        if (useImage) {
+          const galleryImages = Array.from(galleryEl?.querySelectorAll("img") || []);
+          const galleryUnchanged = galleryImages.length === initialGalleryImages.length && galleryImages.every((image, index) => image.src === initialGalleryImages[index]);
+          const galleryImg = galleryImages[0];
+          if (galleryUnchanged && img?.src && galleryImg) galleryImg.src = img.src;
         }
         parentGallery.removeChild(livePreview);
-        parentGallery.style.minHeight = "unset";
-        parentGallery.style.maxHeight = "unset";
+      }
+      if (parentGallery) {
         parentGallery.style.overflow = "unset";
       }
     } catch {
@@ -11104,66 +11243,95 @@ function requestProgress(id_task = "undefined", progressEl = null, galleryEl = n
   };
   const previewVisible = () => {
     try {
-      return !galleryEl?.closest(".section")?.classList.contains("minimize");
+      return galleryEl ? !galleryEl.closest(".section")?.classList.contains("minimize") : true;
     } catch {
       return true;
     }
   };
+  const onProgressDataHandler = async (res, caller) => {
+    if (stopped) return;
+    if (res?.debug) debug("progress:", { start: dateStart, res });
+    lastState = res;
+    const elapsedFromStart = (Date.now() - dateStart) / 1e3;
+    hasStarted = hasStarted || res.active;
+    if (res.completed || !res.active && (hasStarted || once)) {
+      debug("progress", { end: res, reason: res.completed ? "completed" : "inactive" });
+      const hidden = document.hidden || !previewVisible();
+      if (!res.paused) removeLivePreview(!hidden);
+      return;
+    }
+    if (elapsedFromStart > progressTimeout && !res.queued && res.progress === prevProgress) {
+      debug("progress", { end: res, reason: "progressTimeout" });
+      if (!res.paused) removeLivePreview();
+      return;
+    }
+    if (elapsedFromStart > startTimeout && !res.queued && !res.active) {
+      debug("progress", { end: res, reason: "startTimeout" });
+      if (!res.paused) removeLivePreview();
+      return;
+    }
+    if (res.progress !== prevProgress) {
+      dateStart = Date.now();
+      prevProgress = res.progress;
+    }
+    progressTasks.set(progressKey, res);
+    renderTaskProgress();
+    if (res.live_preview && !livePreview) initLivePreview();
+    let id_live_preview = res.id_live_preview;
+    if (res.live_preview && galleryEl) {
+      if (img.src !== res.live_preview) img.src = res.live_preview;
+      id_live_preview = res.id_live_preview;
+    }
+    if (onProgress) onProgress(res);
+    let timeout = Math.max(window.opts.live_preview_refresh_period || 500, 500);
+    timeout += (Math.random() * 0.4 - 0.2) * timeout;
+    setTimeout(() => caller(id_task, id_live_preview), timeout);
+  };
+  const onProgressErrorHandler = (err) => {
+    if (stopped) return;
+    error("progress", { error: err });
+    removeLivePreview();
+  };
   const startLivePreview = (taskId, id_live_preview) => {
-    if (window.opts.live_preview_refresh_period === 0) return;
-    let request_id = -1;
+    if (stopped) return;
     const hidden = document.hidden || !previewVisible();
+    let request_id = id_live_preview;
     if (hidden) {
       if (!window.opts.live_preview_require_focus) request_id = id_live_preview;
-    } else {
-      request_id = id_live_preview;
+    } else if (window.opts.live_preview_refresh_period === 0) {
+      request_id = -1;
     }
-    const onProgressHandler = (res) => {
-      if (res?.debug) debug("progress:", { start: dateStart, id: request_id, res });
-      lastState = res;
-      const elapsedFromStart = (Date.now() - dateStart) / 1e3;
-      hasStarted = hasStarted || res.active;
-      if (res.completed || !res.active && (hasStarted || once)) {
-        debug("progress", { end: res, reason: res.completed ? "completed" : "inactive" });
-        if (!res.paused) removeLivePreview(!hidden);
-        return;
-      }
-      if (elapsedFromStart > progressTimeout && !res.queued && res.progress === prevProgress) {
-        debug("progress", { end: res, reason: "progressTimeout" });
-        if (!res.paused) removeLivePreview(false);
-        return;
-      }
-      if (elapsedFromStart > startTimeout && !res.queued && !res.active) {
-        debug("progress", { end: res, reason: "startTimeout" });
-        if (!res.paused) removeLivePreview(false);
-        return;
-      }
-      if (res.progress !== prevProgress) {
-        dateStart = Date.now();
-        prevProgress = res.progress;
-      }
-      setProgress(res);
-      if (res.live_preview && !livePreview) initLivePreview();
-      if (res.live_preview && galleryEl) {
-        if (img.src !== res.live_preview) img.src = res.live_preview;
-        id_live_preview = res.id_live_preview;
-      }
-      if (onProgress) onProgress(res);
-      setTimeout(() => startLivePreview(id_task, id_live_preview), window.opts.live_preview_refresh_period || 500);
-    };
-    const onProgressErrorHandler = (err) => {
-      error("progress", { error: err });
-      removeLivePreview(false);
-    };
-    xhrPost("./internal/progress", { id_task, id_live_preview: request_id }, onProgressHandler, onProgressErrorHandler, false, 3e4);
+    xhrPost("./internal/progress", { id_task, id_live_preview: request_id }, onLivePreviewHandler, onProgressErrorHandler, false, 3e4);
   };
+  const startProgress = (taskId, id_live_preview) => {
+    if (stopped) return;
+    xhrPost("./internal/progress", { id_task, id_live_preview: -1 }, onProgressHandler, onProgressErrorHandler, false, 3e4);
+  };
+  const onProgressHandler = (res) => onProgressDataHandler(res, startProgress);
+  const onLivePreviewHandler = (res) => onProgressDataHandler(res, startLivePreview);
   debug("progress", { start: dateStart });
   startLivePreview(id_task, 0);
+  startProgress(id_task, -1);
 }
 window.checkPaused = checkPaused;
 window.requestInterrupt = requestInterrupt;
 window.randomId = randomId;
 window.requestProgress = requestProgress;
+
+// ui/dynamicUI.ts
+var lastCheckpoint = "";
+async function updateUI(model) {
+  if (model.checkpoint === lastCheckpoint) return;
+  lastCheckpoint = model.checkpoint;
+  log("modelUpdate", model);
+}
+async function updateModel() {
+  const req = await authFetch2(`${window.api}/checkpoint`);
+  if (req && req.ok) {
+    const model = await req.json();
+    if (model?.type?.length > 0) updateUI(model);
+  }
+}
 
 // ui/ui.ts
 window.opts = {};
@@ -11275,8 +11443,8 @@ async function setTheme(val, old) {
   }
   for (const link of links) {
     const href = link.href.replace(old, val);
-    const res = await fetch(href);
-    if (res.ok) {
+    const res = await authFetch2(href);
+    if (res?.ok) {
       log("setTheme", old, val);
       link.href = link.href.replace(old, val);
     } else {
@@ -11389,6 +11557,21 @@ function getCaptionActiveTab(...args) {
   const res = create_tab_index_args("mode_caption", args);
   return res;
 }
+function setHeader(text) {
+  const headers = gradioApp().querySelectorAll(".header-text");
+  headers.forEach((header) => {
+    header.style.transition = "none";
+    header.style.color = "var(--sd-muted-color)";
+    header.textContent = text;
+    setTimeout(() => {
+      header.style.transition = "color 1s";
+      header.style.color = "transparent";
+      setTimeout(() => {
+        header.textContent = "";
+      }, 1e3);
+    }, 1e3);
+  });
+}
 function clearGallery(tabname) {
   const gallery = gradioApp().getElementById(`${tabname}_gallery`);
   gallery.classList.remove("logo");
@@ -11396,9 +11579,10 @@ function clearGallery(tabname) {
   footer.style.display = "flex";
 }
 function submit_txt2img(...args) {
-  log("submitTxt");
-  clearGallery("txt2img");
   const id = randomId();
+  log("submitTxt", id);
+  setHeader(`Txt2Img: ${id}`);
+  clearGallery("txt2img");
   requestProgress(id, null, gradioApp().getElementById("txt2img_gallery"));
   const res = create_submit_args(args);
   res[0] = id;
@@ -11407,9 +11591,10 @@ function submit_txt2img(...args) {
   return res;
 }
 function submit_img2img(...args) {
-  log("submitImg");
-  clearGallery("img2img");
   const id = randomId();
+  log("submitImg", id);
+  setHeader(`Img2Img: ${id}`);
+  clearGallery("img2img");
   requestProgress(id, null, gradioApp().getElementById("img2img_gallery"));
   const res = create_submit_args(args);
   res[0] = id;
@@ -11419,9 +11604,10 @@ function submit_img2img(...args) {
   return res;
 }
 function submit_control(...args) {
-  log("submitControl");
-  clearGallery("control");
   const id = randomId();
+  log("submitControl", id);
+  setHeader(`Generate: ${id}`);
+  clearGallery("control");
   requestProgress(id, null, gradioApp().getElementById("control_gallery"));
   const res = create_submit_args(args);
   res[0] = id;
@@ -11434,10 +11620,27 @@ function submit_control(...args) {
   window.submit_state = "";
   return res;
 }
-function submit_video(...args) {
-  log("submitVideo");
-  clearGallery("video");
+function submit_scheduler(...args) {
   const id = randomId();
+  log("submitScheduler", id);
+  setHeader(`Scheduler: ${id}`);
+  const res = create_submit_args(args);
+  res[0] = id;
+  res[1] = window.submit_state;
+  const tabs = Array.from(gradioApp().querySelectorAll("#control-tabs > .tab-nav > button"));
+  const tabIdx = tabs.findIndex((btn) => btn.classList.contains("selected"));
+  const tabNames = ["ControlNet", "T2I Adapter", "XS", "Lite", "Reference"];
+  const selectedTab = tabNames[tabIdx] || "ControlNet";
+  res[2] = selectedTab.toLowerCase();
+  res[3] = "scheduled";
+  window.submit_state = "";
+  return res;
+}
+function submit_video(...args) {
+  const id = randomId();
+  log("submitVideo", id);
+  setHeader(`Video: ${id}`);
+  clearGallery("video");
   requestProgress(id, null, gradioApp().getElementById("video_gallery"));
   const res = create_submit_args(args);
   res[0] = id;
@@ -11448,6 +11651,7 @@ function submit_video(...args) {
 function submit_framepack(...args) {
   const id = randomId();
   log("submitFramepack", id);
+  setHeader(`Video Framepack: ${id}`);
   requestProgress(id, null, null);
   window.submit_state = "";
   args[0] = id;
@@ -11456,7 +11660,17 @@ function submit_framepack(...args) {
 function submit_ltx(...args) {
   const id = randomId();
   log("submitFramepack", id);
-  requestProgress(id, null, null);
+  setHeader(`Video LTX: ${id}`);
+  requestProgress(id, null, gradioApp().getElementById("ltx_output_video"));
+  window.submit_state = "";
+  args[0] = id;
+  return args;
+}
+function submit_minimax(...args) {
+  const id = randomId();
+  log("submitMiniMax", id);
+  setHeader(`Video MiniMax: ${id}`);
+  requestProgress(id, null, gradioApp().getElementById("minimax_output_video"));
   window.submit_state = "";
   args[0] = id;
   return args;
@@ -11465,13 +11679,21 @@ function submit_video_wrapper(...args) {
   const modernEl = gradioApp().querySelector(".video_output.fade-in");
   let id = modernEl ? modernEl.id : args[0];
   id = id.replace("video-selector-", "");
-  log("submitVideoWrapper", id);
   const btn = gradioApp().getElementById(`${id}_generate_btn`);
+  log("submitVideoWrapper", { type: id, found: !!btn });
+  if (btn) btn.click();
+}
+function submit_video_schedule_wrapper(...args) {
+  const currentTabElement = gradioApp().getElementById("video_current_tab")?.querySelector("input, textarea");
+  const currentTab = currentTabElement?.value || "video";
+  const btn = gradioApp().getElementById(`${currentTab}_schedule_btn`);
+  log("submitVideoSchedule", { type: currentTab, found: !!btn });
   if (btn) btn.click();
 }
 function submit_postprocessing(...args) {
   const id = randomId();
   log("SubmitProcess", id);
+  setHeader(`Process: ${id}`);
   clearGallery("extras");
   requestProgress(id, null, null);
   window.submit_state = "";
@@ -11530,6 +11752,13 @@ function recalculate_prompts_inpaint(...args) {
 function recalculate_prompts_control(...args) {
   recalculatePromptTokens("control_prompt");
   recalculatePromptTokens("control_neg_prompt");
+  return Array.from(arguments);
+}
+function recalculate_prompts_video(...args) {
+  for (const promptId of ["video_prompt", "video_neg_prompt"]) {
+    const textarea = gradioApp().querySelector(`#${promptId} > label > textarea`);
+    if (textarea instanceof HTMLTextAreaElement) textarea.dispatchEvent(new Event("input", { bubbles: true }));
+  }
   return Array.from(arguments);
 }
 function registerDragDrop() {
@@ -11629,7 +11858,7 @@ async function restartReload(initial = true) {
   document.body.innerHTML = "<h1>Server shutdown in progress...</h1>";
   if (initial) await delay(1e4);
   try {
-    const res = await authFetch(`${window.api}/progress?skip_current_image=true`);
+    const res = await authFetch2(`${window.api}/progress?skip_current_image=true`);
     console.log("restartReload", res);
     if (res?.ok) {
       document.body.innerHTML = "<h1>Server restart in progress...</h1>";
@@ -11719,21 +11948,6 @@ function updateImg2imgResizeToTextAfterChangingImage() {
   if (el2) setTimeout(() => gradioApp().getElementById("img2img_update_resize_to").click(), 500);
   return [];
 }
-async function toggleCompact(val, old) {
-  if (val === old) return;
-  log("toggleCompact", val);
-  if (val) {
-    gradioApp().style.setProperty("--layout-gap", "var(--spacing-md)");
-    gradioApp().querySelectorAll("input[type=range]").forEach((el2) => el2.classList.add("hidden"));
-    gradioApp().querySelectorAll("div .form").forEach((el2) => el2.classList.add("form-compact"));
-    gradioApp().querySelectorAll(".small-accordion .label-wrap").forEach((el2) => el2.classList.add("accordion-compact"));
-  } else {
-    gradioApp().style.setProperty("--layout-gap", "var(--spacing-xxl)");
-    gradioApp().querySelectorAll("input[type=range]").forEach((el2) => el2.classList.remove("hidden"));
-    gradioApp().querySelectorAll("div .form").forEach((el2) => el2.classList.remove("form-compact"));
-    gradioApp().querySelectorAll(".small-accordion .label-wrap").forEach((el2) => el2.classList.remove("accordion-compact"));
-  }
-}
 var kanvasNotifyTimer;
 function notifyKanvasResize(width, height) {
   if (window.resizeStage) {
@@ -11757,11 +11971,12 @@ async function reconnectUI() {
   const sd_model = gradioApp().getElementById("setting_sd_model_checkpoint");
   let loadingStarted = 0;
   let loadingMonitor = null;
-  const sd_model_callback = () => {
+  const sd_model_callback = async () => {
     const loading = sd_model.querySelector(".eta-bar");
     if (!loading) {
       loadingStarted = 0;
       clearInterval(loadingMonitor);
+      updateModel();
     } else if (loadingStarted === 0) {
       loadingStarted = Date.now();
       loadingMonitor = setInterval(() => {
@@ -11788,13 +12003,16 @@ window.selected_gallery_index = selected_gallery_index;
 window.selected_gallery_files = selected_gallery_files;
 window.send_to_kanvas = send_to_kanvas;
 window.submit_control = submit_control;
+window.submit_scheduler = submit_scheduler;
 window.submit_framepack = submit_framepack;
 window.submit_img2img = submit_img2img;
 window.submit_ltx = submit_ltx;
+window.submit_minimax = submit_minimax;
 window.submit_postprocessing = submit_postprocessing;
 window.submit = submit_txt2img;
 window.submit_txt2img = submit_txt2img;
 window.submit_video = submit_video;
+window.submit_video_schedule_wrapper = submit_video_schedule_wrapper;
 window.submit_video_wrapper = submit_video_wrapper;
 window.switch_to_txt2img = switch_to_txt2img;
 window.switch_to_img2img_tab = switch_to_img2img_tab;
@@ -11810,6 +12028,7 @@ window.recalculate_prompts_txt2img = recalculate_prompts_txt2img;
 window.recalculate_prompts_img2img = recalculate_prompts_img2img;
 window.recalculate_prompts_inpaint = recalculate_prompts_inpaint;
 window.recalculate_prompts_control = recalculate_prompts_control;
+window.recalculate_prompts_video = recalculate_prompts_video;
 window.selectCheckpoint = selectCheckpoint;
 window.selectVAE = selectVAE;
 window.selectUNet = selectUNet;
@@ -12040,19 +12259,34 @@ function parseLogLine(line) {
     msg: String(parsed.msg ?? "")
   };
 }
+function updateCounters() {
+  const elWarn = document.getElementById("logWarnings");
+  const elErr = document.getElementById("logErrors");
+  const modenUIBtn = document.getElementById("btn_console");
+  if (elWarn) elWarn.innerText = String(logWarnings);
+  if (elErr) elErr.innerText = String(logErrors);
+  if (modenUIBtn) {
+    modenUIBtn.setAttribute("error-count", logErrors > 0 ? String(logErrors) : "");
+    modenUIBtn.style.backgroundColor = logErrors > 0 ? "var(--color-error)" : "";
+    modenUIBtn.title = `Log
+Errors ${logErrors}
+Warnings ${logWarnings}`;
+  }
+}
 async function clearErrors() {
   logWarnings = 0;
   logErrors = 0;
+  updateCounters();
   log("clearErrors");
 }
 async function initClearErrorsButton() {
   const btnServerClear = document.getElementById("btn_console_log_server_clear");
   if (btnServerClear) {
-    btnServerClear.onclick = async (evt) => {
+    btnServerClear.addEventListener("click", (evt) => {
       evt.preventDefault();
       evt.stopPropagation();
       clearErrors();
-    };
+    });
   }
 }
 async function logMonitor() {
@@ -12081,18 +12315,7 @@ async function logMonitor() {
     }
     if (atBottom2) logMonitorEl.scrollTop = logMonitorEl.scrollHeight;
     else if (logMonitorEl.parentElement) logMonitorEl.parentElement.style.cssText = "border-bottom: 2px solid var(--highlight-color);";
-    const elWarn = document.getElementById("logWarnings");
-    const elErr = document.getElementById("logErrors");
-    const modenUIBtn = document.getElementById("btn_console");
-    if (elWarn) elWarn.innerText = String(logWarnings);
-    if (elErr) elErr.innerText = String(logErrors);
-    if (modenUIBtn) {
-      modenUIBtn.setAttribute("error-count", logErrors > 0 ? String(logErrors) : "");
-      modenUIBtn.style.backgroundColor = logErrors > 0 ? "var(--color-error)" : "";
-      modenUIBtn.title = `Log
-Errors ${logErrors}
-Warnings ${logWarnings}`;
-    }
+    updateCounters();
   };
   const txtGallery = document.getElementById("txt2img_gallery");
   if (txtGallery) txtGallery.style.height = window.opts.logmonitor_show ? "50vh" : "55vh";
@@ -12119,7 +12342,7 @@ Warnings ${logWarnings}`;
   if (!logMonitorEl) return;
   const atBottom = logMonitorEl.scrollHeight <= logMonitorEl.scrollTop + logMonitorEl.clientHeight;
   try {
-    const res = await authFetch(`${window.api}/log?clear=True`);
+    const res = await authFetch2(`${window.api}/log?clear=True`);
     if (res?.ok) {
       logMonitorStatus = true;
       const lines = await res.json();
@@ -12183,7 +12406,7 @@ async function initLogMonitor() {
     `;
   }
   el2.style.display = "none";
-  authFetch(`${window.api}/start?agent=${encodeURI(navigator.userAgent)}`);
+  authFetch2(`${window.api}/start?agent=${encodeURI(navigator.userAgent)}`);
   logMonitor();
   initClearErrorsButton();
   const t1 = performance.now();
@@ -12193,6 +12416,7 @@ async function initLogMonitor() {
 
 // ui/settings.ts
 var settingsInitialized = false;
+var settingsCallbacksInitialized = false;
 var opts_metadata = {};
 var opts_tabs = {};
 function getSettingsTabs() {
@@ -12209,7 +12433,6 @@ function monitorOption(option, callback) {
 }
 var AppyOpts = [
   // monitored opts
-  { compact_view: (val, old) => toggleCompact(val, old) },
   { gradio_theme: (val, old) => setTheme(val, old) },
   { font_size: (val, old) => setFontSize(val, old) }
 ];
@@ -12235,7 +12458,9 @@ async function updateOpts(json_string) {
       if (t4 - t3 > 100) debug("AppyOptSlow", key, `time=${Math.round(t4 - t3)}`);
     }
   }
+  const optsSetAt = performance.now();
   window.opts = new_opts;
+  const metadataStart = performance.now();
   Object.entries(opts_metadata).forEach(([opt, meta]) => {
     if (!opts_tabs[meta.tab_name]) opts_tabs[meta.tab_name] = {};
     if (!opts_tabs[meta.tab_name].unsaved_keys) opts_tabs[meta.tab_name].unsaved_keys = /* @__PURE__ */ new Set();
@@ -12244,7 +12469,14 @@ async function updateOpts(json_string) {
     else opts_tabs[meta.tab_name].saved_keys.add(opt);
   });
   const t2 = performance.now();
-  log("updateOpts", { settings: Object.keys(new_opts).length, callbacks: Math.round(t2 - t1), apply: Math.round(t1 - t0) });
+  log("updateOpts", {
+    settings: Object.keys(new_opts).length,
+    callbacks: Math.round(optsSetAt - t1),
+    apply: Math.round(t1 - t0),
+    optsSetMs: Math.round(optsSetAt - t0),
+    uiuxSeparator: Object.hasOwn(new_opts, "uiux_separator_appearance"),
+    metadata: Math.round(t2 - metadataStart)
+  });
   timer("updateOpts", t2 - t0);
 }
 function showAllSettings() {
@@ -12253,6 +12485,16 @@ function showAllSettings() {
     elem.style.display = "block";
   });
 }
+function openSettingsSection(sectionId) {
+  const settingsTab = gradioApp().getElementById("tab_settings");
+  const settingsButton = settingsTab ? gradioApp().querySelector(`button[aria-controls="${settingsTab.id}"]`) : null;
+  settingsButton?.click();
+  const section = gradioApp().getElementById(`settings_section_tab_${sectionId}`);
+  const sectionButton = section ? gradioApp().querySelector(`button[aria-controls="${section.id}"]`) : null;
+  sectionButton?.click();
+  section?.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+window.openSettingsSection = openSettingsSection;
 function markIfModified(setting_name, value) {
   if (!opts_metadata[setting_name]) return;
   const elem = gradioApp().getElementById(`modification_indicator_${setting_name}`);
@@ -12285,18 +12527,22 @@ ${unsaved.size} default values`;
 }
 window.markIfModified = markIfModified;
 function updateAllOpts() {
-  if (Object.keys(opts).length !== 0) return false;
   const json_elem = gradioApp().getElementById("settings_json");
   log("updateAllOpts", !!json_elem);
   if (!json_elem) return false;
   json_elem.parentElement.style.display = "none";
-  const textarea = json_elem.querySelector("textarea");
-  const jsdata = textarea.value;
-  updateOpts(jsdata);
+  if (Object.keys(opts).length === 0) {
+    const textarea = json_elem.querySelector("textarea");
+    updateOpts(textarea.value);
+  }
   return true;
 }
+function loadInitialOpts() {
+  return updateAllOpts();
+}
 async function onAfterUiUpdateCallback() {
-  if (!updateAllOpts()) return;
+  if (settingsCallbacksInitialized || !updateAllOpts()) return;
+  settingsCallbacksInitialized = true;
   const json_elem = gradioApp().getElementById("settings_json");
   const textarea = json_elem.querySelector("textarea");
   executeCallbacks(optionsChangedCallbacks);
@@ -12362,8 +12608,8 @@ async function initModels() {
   const el2 = gradioApp().getElementById("main_info");
   const en = gradioApp().getElementById("txt2img_extra_networks");
   if (!el2 || !en) return;
-  const req = await authFetch(`${window.api}/sd-models`);
-  const res = req.ok ? await req.json() : [];
+  const req = await authFetch2(`${window.api}/sd-models`);
+  const res = req && req.ok ? await req.json() : [];
   log("initModels", res.length);
   const ready = () => `
     <p style='color: white'>Ready</p>
@@ -12424,10 +12670,11 @@ async function initSettings() {
 
 // ui/monitor.ts
 var monitorActive = false;
+var wsTimer;
 var ConnectionMonitorState = class _ConnectionMonitorState {
   static ws;
   static url = "";
-  static delay = 1e3;
+  static delay = 2e3;
   static element;
   static version = "";
   static commit = "";
@@ -12444,10 +12691,11 @@ var ConnectionMonitorState = class _ConnectionMonitorState {
     return name.replace(/\s*\[.*\]\s*$/, "").split(/[\\/]/).pop().trim() || "unknown model";
   }
   static setData({ online, data }) {
+    window.serverOnline = online;
     if (online !== this.online) {
       this.online = online;
       this.ts = /* @__PURE__ */ new Date();
-      debug("monitorState", { online: _ConnectionMonitorState.online, ts: _ConnectionMonitorState.ts });
+      debug("monitorState", { online: _ConnectionMonitorState.online, ts: _ConnectionMonitorState.ts?.toLocaleTimeString() });
     }
     if (data?.updated) this.version = data.updated;
     if (data?.commit) this.commit = data.commit;
@@ -12472,7 +12720,7 @@ var ConnectionMonitorState = class _ConnectionMonitorState {
       else return;
     }
     this.element.dataset.hint = this.toHTML();
-    this.element.style.backgroundColor = this.online ? "var(--sd-main-accent-color)" : "var(--color-error)";
+    this.element.style.background = this.online ? "var(--sd-main-accent-color)" : "var(--color-error)";
   }
 };
 async function updateIndicator(online, data = {}, msg) {
@@ -12480,21 +12728,41 @@ async function updateIndicator(online, data = {}, msg) {
   ConnectionMonitorState.updateState();
   if (msg) log("monitorConnection:", { online, data, msg });
 }
+function scheduleNextLoop() {
+  if (wsTimer) {
+    clearTimeout(wsTimer);
+    wsTimer = void 0;
+  }
+  const offlineDurationMs = Date.now() - ConnectionMonitorState.ts.getTime();
+  if (!ConnectionMonitorState.online && offlineDurationMs > 60 * 60 * 1e3) ConnectionMonitorState.delay = 1e4;
+  else if (!ConnectionMonitorState.online && offlineDurationMs > 5 * 60 * 1e3) ConnectionMonitorState.delay = 5e3;
+  else ConnectionMonitorState.delay = 1e3;
+  wsTimer = setTimeout(wsMonitorLoop, ConnectionMonitorState.delay);
+}
 async function wsMonitorLoop() {
-  const delayed = Date.now() - ConnectionMonitorState.ts.getTime();
-  if (delayed > 60 * 60 && ConnectionMonitorState.delay < 10 && !ConnectionMonitorState.online) ConnectionMonitorState.delay = 1e4;
-  else if (delayed > 5 * 60 && ConnectionMonitorState.delay < 5 && !ConnectionMonitorState.online) ConnectionMonitorState.delay = 5e3;
-  else ConnectionMonitorState.delay = 2e3;
+  if (ConnectionMonitorState.ws) {
+    ConnectionMonitorState.ws.onopen = null;
+    ConnectionMonitorState.ws.onmessage = null;
+    ConnectionMonitorState.ws.onclose = null;
+    ConnectionMonitorState.ws.onerror = null;
+    try {
+      ConnectionMonitorState.ws.close();
+    } catch {
+    }
+    ConnectionMonitorState.ws = void 0;
+  }
   try {
-    ConnectionMonitorState.ws = new WebSocket(`${ConnectionMonitorState.url}/queue/join`);
-    ConnectionMonitorState.ws.onopen = () => {
+    ConnectionMonitorState.ws = new WebSocket(`${ConnectionMonitorState.url}/internal/monitor`);
+    ConnectionMonitorState.ws.onopen = () => updateIndicator(true);
+    ConnectionMonitorState.ws.onmessage = (msg) => updateIndicator(true, msg.data ? JSON.parse(msg.data) : {});
+    ConnectionMonitorState.ws.onclose = () => {
+      updateIndicator(false);
+      scheduleNextLoop();
     };
-    ConnectionMonitorState.ws.onmessage = () => updateIndicator(true);
-    ConnectionMonitorState.ws.onclose = () => setTimeout(wsMonitorLoop, ConnectionMonitorState.delay);
     ConnectionMonitorState.ws.onerror = (e) => updateIndicator(false, {}, String(e.message || "unknown error"));
   } catch (e) {
     updateIndicator(false, {}, String(e.message || e));
-    setTimeout(monitorConnection, ConnectionMonitorState.delay);
+    scheduleNextLoop();
   }
 }
 async function monitorConnection() {
@@ -12508,7 +12776,7 @@ async function monitorConnection() {
   ConnectionMonitorState.startup = /* @__PURE__ */ new Date();
   let data = {};
   try {
-    const res = await authFetch(`${window.api}/version`);
+    const res = await authFetch2(`${window.api}/version`);
     if (!res) throw new Error("No response");
     data = await res.json();
     log("monitorConnection:", { data });
@@ -12518,7 +12786,7 @@ async function monitorConnection() {
     wsMonitorLoop();
   } catch {
     updateIndicator(false, data);
-    setTimeout(monitorConnection, ConnectionMonitorState.delay);
+    scheduleNextLoop();
   }
 }
 
@@ -12987,6 +13255,7 @@ var minCleanupCount = 1e3;
 var minCleanupTime = 1e3 * 60 * 60;
 var folderStylesheet = new CSSStyleSheet();
 var fileStylesheet = new CSSStyleSheet();
+var galleryInitialized = false;
 var separatorStates = /* @__PURE__ */ new Map();
 var el = {
   folders: void 0,
@@ -13007,7 +13276,8 @@ var icons = {
   Sort: String.fromCodePoint(8645),
   Images: String.fromCodePoint(128461)
 };
-var SUPPORTED_EXTENSIONS = ["jpg", "jpeg", "png", "webp", "tiff", "jp2", "jxl", "gif", "mp4", "mkv", "avi", "mjpeg", "mpg", "avr"];
+var loadingSvg = `data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%" viewBox="0 0 100 100" preserveAspectRatio="xMidYMid meet"><g><circle cx="50" cy="50" r="12" stroke="%233b82f6" stroke-width="3" stroke-dasharray="55 25" fill="none"><animateTransform attributeName="transform" type="rotate" repeatCount="indefinite" dur="0.8s" values="0 50 50;360 50 50"/></circle></g></svg>`;
+var SUPPORTED_EXTENSIONS = ["jpg", "jpeg", "png", "webp", "tiff", "jp2", "jxl", "gif", "heif", "heic", "mp4", "mkv", "mov", "ts", "webm", "avi"];
 var gallerySorter = {
   nameA: { name: "Name Ascending", func: (a, b) => a.name.localeCompare(b.name) },
   nameD: { name: "Name Descending", func: (b, a) => a.name.localeCompare(b.name) },
@@ -13387,8 +13657,8 @@ async function delayFetchThumb(fn, signal) {
   try {
     outstanding++;
     const ts = t0.toString();
-    const res = await authFetch(`${window.api}/browser/thumb?file=${encodeURI(fn)}&ts=${ts}&exif=false`, { priority: "low" });
-    if (!res.ok) {
+    const res = await authFetch2(`${window.api}/browser/thumb?file=${encodeURI(fn)}&ts=${ts}&exif=false`, { priority: "low" });
+    if (!res?.ok) {
       error(`fetchThumb: ${res.statusText}`);
       return void 0;
     }
@@ -13463,7 +13733,7 @@ Resolution: ${this.width} x ${this.height}`;
         }
       }
     };
-    let ok2 = true;
+    let ok = true;
     if (cachedData?.img) {
       img.src = cachedData.img;
       this.exif = cachedData.exif;
@@ -13476,7 +13746,7 @@ Resolution: ${this.width} x ${this.height}`;
       try {
         const json = await delayFetchThumb(this.src, this.#signal);
         if (!json) {
-          ok2 = false;
+          ok = false;
           pb.stats.failed = (pb.stats.failed || 0) + 1;
         } else {
           img.src = json.data;
@@ -13511,7 +13781,7 @@ Resolution: ${this.width} x ${this.height}`;
     pb.stats.callback = (pb.stats.callback || 0) + Math.round(performance.now() - t0);
     if (this.#signal.aborted) return;
     galleryHashes.add(this.hash);
-    if (!ok2) return;
+    if (!ok) return;
     img.onclick = () => {
       setGallerySelectionByElement(this, { send: true });
     };
@@ -13864,7 +14134,6 @@ async function thumbCacheCleanup(folder, imgCount, controller, force = false) {
       const keptGalleryHashes = force ? /* @__PURE__ */ new Set() : new Set(galleryHashes.values());
       const folderNormalized = folder.replace(/\/+/g, "/").replace(/\/$/, "");
       const recursiveFolder = IDBKeyRange.bound(folderNormalized, `${folderNormalized}\uFFFF`, false, true);
-      if (keptGalleryHashes.size < minCleanupCount && !force) return;
       const cachedHashesCount = await idbCount(recursiveFolder).catch((e) => {
         error("maintenanceQueue", { folder, error: e });
         return Infinity;
@@ -13916,7 +14185,7 @@ async function fetchFilesHT(evt, controller) {
   const fragment = document.createDocumentFragment();
   updateStatusLine(["Folder", evt.target.name], "in-progress");
   let numFiles = 0;
-  const res = await authFetch(`${window.api}/browser/files?folder=${encodeURI(evt.target.name)}`);
+  const res = await authFetch2(`${window.api}/browser/files?folder=${encodeURI(evt.target.name)}`);
   if (!res || res.status !== 200) {
     updateStatusLine(["Folder", evt.target.name], ["Failed", res?.statusText || "No response"]);
     return;
@@ -14004,7 +14273,7 @@ async function fetchFilesWS(evt) {
   ws.send(encodeURI(evt.target.name));
 }
 async function updateFolders() {
-  const res = await authFetch(`${window.api}/browser/folders`);
+  const res = await authFetch2(`${window.api}/browser/folders`);
   if (!res || res.status !== 200) return;
   url = res.url.split("/sdapi")[0].replace("http", "ws");
   const folders = await res.json();
@@ -14078,7 +14347,7 @@ async function initGalleryAutoRefresh() {
   galleryVisObserver.observe(galleryTab, { attributeFilter: ["class", "style"], attributeOldValue: true });
 }
 async function overlayDelete(evt) {
-  const res = await authFetch(`${window.api}/delete-image?file=${encodeURIComponent(currentImage)}`, { method: "DELETE" });
+  const res = await authFetch2(`${window.api}/delete-image?file=${encodeURIComponent(currentImage)}`, { method: "DELETE" });
   evt.stopPropagation();
   if (!res || res.status !== 200) {
     error("galleryDelete", { file: currentImage, status: res?.status, statusText: res?.statusText });
@@ -14102,7 +14371,7 @@ async function overlayInfo(evt) {
   evt.stopPropagation();
   const tgt = document.getElementById("html_info_formatted_gallery");
   if (!tgt) return;
-  const res = await authFetch(`${window.api}/png-info?file=${encodeURI(currentImage)}`);
+  const res = await authFetch2(`${window.api}/png-info?file=${encodeURI(currentImage)}`);
   if (!res || res.status !== 200) return;
   const data = await res.json();
   log("galleryInfo res", data);
@@ -14147,6 +14416,53 @@ async function createOverlay() {
   btnInfo.addEventListener("click", overlayInfo);
   el.overlay.append(btnInfo, btnDelete, btnDownload);
 }
+async function observeImageError(img) {
+  if (!img || !img.src) return;
+  if (!img.src.toLowerCase().includes(".heic") && !img.src.toLowerCase().includes(".heif")) return;
+  const origSrc = img.src;
+  try {
+    const t0 = performance.now();
+    img.src = loadingSvg;
+    const { default: heic2any } = await import("https://esm.sh/heic2any@0.0.4");
+    const res = await authFetch2(origSrc);
+    if (!res || res.status !== 200) return;
+    const imageBlob = await res.blob();
+    if (!imageBlob || imageBlob.size <= 1024) {
+      error("imageHEIC", { src: origSrc, res, blob: imageBlob });
+      return;
+    }
+    const convertedBlob = await heic2any({
+      blob: imageBlob,
+      toType: "image/jpeg",
+      quality: 0.9
+    });
+    img.src = URL.createObjectURL(convertedBlob);
+    const t1 = performance.now();
+    log("imageHEIC", { time: Math.round(t1 - t0), originalSize: imageBlob.size, convertedSize: convertedBlob.size });
+  } catch (err) {
+    error("imageHEIC:", { src: origSrc, err });
+  }
+}
+async function observeGalleryMutations() {
+  const galleryContainers = document.querySelectorAll(".gradio-gallery");
+  for (const galleryContainer of galleryContainers) {
+    if (!galleryContainer) return;
+    const galleryObserver = new MutationObserver((mutations) => {
+      for (const mutation of mutations) {
+        if (mutation.type === "childList" && mutation.addedNodes.length > 0) {
+          const img = galleryContainer.querySelector("img");
+          if (img && !galleryContainer.dataset.errorObserved) {
+            galleryContainer.dataset.errorObserved = "true";
+            log("imageErrorHandler", { gallery: galleryContainer.id });
+            img.addEventListener("error", () => observeImageError(img));
+            galleryObserver.disconnect();
+          }
+        }
+      }
+    });
+    galleryObserver.observe(galleryContainer, { childList: true, subtree: true });
+  }
+}
 async function blockQueueUntilReady() {
   maintenanceQueue.enqueue({
     signal: new AbortController().signal,
@@ -14187,12 +14503,18 @@ async function initGallery() {
   const progress = gradioApp().getElementById("tab-gallery-progress");
   if (progress) pb.attachTo(progress);
   else log("initGallery", "Failed to attach loading progress bar");
+  if (galleryInitialized) {
+    log("initGallery", "already initialized");
+    return;
+  }
+  galleryInitialized = true;
   el.search.addEventListener("input", gallerySearch);
   el.btnSend = gradioApp().getElementById("tab-gallery-send-image");
   document.getElementById("tab-gallery-files").style.height = opts.logmonitor_show ? "75vh" : "85vh";
   monitorGalleries();
   updateFolders();
   initGalleryAutoRefresh();
+  observeGalleryMutations();
   [
     "browser_folders",
     "outdir_samples",
@@ -14246,6 +14568,20 @@ function closeModal(evt, force = false) {
   thumbnails[0].focus();
 }
 function modalImageSwitch(offset) {
+  const chatModalImage = gradioApp().getElementById("modalImage");
+  if (chatModalImage.dataset.chatArtifactId) {
+    const viewer = window.chatImageViewer;
+    if (!viewer) return;
+    viewer.navigate(chatModalImage.dataset.chatArtifactId, offset).then((image) => {
+      if (!image) return;
+      chatModalImage.dataset.chatArtifactId = image.artifactId;
+      chatModalImage.src = image.src;
+      if (chatModalImage.style.display === "none") {
+        gradioApp().getElementById("lightboxModal").style.setProperty("background-image", `url(${image.src})`);
+      }
+    }).catch((err) => log("chatImageViewer.navigate", err));
+    return;
+  }
   const negmod = (n, m) => (n % m + m) % m;
   const galleryButtons = all_gallery_buttons();
   if (galleryButtons.length > 1) {
@@ -14280,6 +14616,13 @@ function modalImageSwitch(offset) {
   }
 }
 function modalSaveImage(event2) {
+  const modalImage = gradioApp().getElementById("modalImage");
+  if (modalImage.dataset.chatArtifactId) {
+    const viewer = window.chatImageViewer;
+    if (viewer) viewer.download(modalImage.dataset.chatArtifactId).catch((err) => log("chatImageViewer.download", err));
+    event2?.stopPropagation();
+    return;
+  }
   const tabName = getENActiveTab();
   const saveBtn = gradioApp().getElementById(`save_${tabName}`);
   log("modalSaveImage", tabName, saveBtn);
@@ -14352,6 +14695,8 @@ function showModal(event2) {
     modalPreviewZone.focus();
     if (opts.viewer_show_metadata) displayExif(modalImage);
   };
+  if (source.dataset.chatArtifactId) modalImage.dataset.chatArtifactId = source.dataset.chatArtifactId;
+  else delete modalImage.dataset.chatArtifactId;
   modalImage.src = source.src;
   if (modalImage.style.display === "none") lb.style.setProperty("background-image", `url(${source.src})`);
   lb.style.display = "flex";
@@ -14359,6 +14704,12 @@ function showModal(event2) {
   event2.stopPropagation();
 }
 function modalDownloadImage() {
+  const modalImage = gradioApp().getElementById("modalImage");
+  if (modalImage.dataset.chatArtifactId) {
+    const viewer = window.chatImageViewer;
+    if (viewer) viewer.download(modalImage.dataset.chatArtifactId).catch((err) => log("chatImageViewer.download", err));
+    return;
+  }
   const link = document.createElement("a");
   link.style.display = "none";
   link.href = gradioApp().getElementById("modalImage").src;
@@ -14426,6 +14777,7 @@ function galleryClickEventHandler(event2) {
     showModal(event2);
   }
 }
+window.galleryClickEventHandler = galleryClickEventHandler;
 async function bindImageViewer() {
   const galleryPreviews = gradioApp().querySelectorAll(".gradio-gallery > div.preview");
   for (const galleryPreview of galleryPreviews) {
@@ -14578,8 +14930,8 @@ var xnEngine = {
   wildcard: new XnIndex([]),
   async fetchJson(path) {
     try {
-      const resp = await fetch(`${window.api}${path}`, { credentials: "include" });
-      if (!resp.ok) throw new Error(`${resp.status}`);
+      const resp = await authFetch(`${window.api}${path}`);
+      if (!resp?.ok) throw new Error(`${resp?.status}`);
       return await resp.json();
     } catch (e) {
       log("autoComplete", { xnFetchFailed: path, error: String(e) });
@@ -14596,16 +14948,24 @@ var xnEngine = {
       }
       this.lora = new XnIndex(items);
     }
-    const embData = await this.fetchJson("/embeddings");
-    if (embData && typeof embData === "object") {
-      const loaded = Array.isArray(embData.loaded) ? embData.loaded : [];
-      this.embed = new XnIndex(loaded.map((name) => ({ name: String(name) })));
+    if (window.opts.diffusers_enable_embed) {
+      const embData = await this.fetchJson("/embeddings");
+      if (embData && typeof embData === "object") {
+        const loaded = Array.isArray(embData.loaded) ? embData.loaded : [];
+        this.embed = new XnIndex(loaded.map((name) => ({ name: String(name) })));
+      }
+    } else {
+      this.embed = new XnIndex([]);
     }
-    const wcData = await this.fetchJson("/wildcards");
-    if (Array.isArray(wcData)) {
-      this.wildcard = new XnIndex(
-        wcData.filter((w) => typeof w === "object" && w && "name" in w && typeof w.name === "string").map((w) => ({ name: w.name }))
-      );
+    if (window.opts.wildcards_enabled) {
+      const wcData = await this.fetchJson("/wildcards");
+      if (Array.isArray(wcData)) {
+        this.wildcard = new XnIndex(
+          wcData.filter((w) => typeof w === "object" && w && "name" in w && typeof w.name === "string").map((w) => ({ name: w.name }))
+        );
+      }
+    } else {
+      this.wildcard = new XnIndex([]);
     }
     log("autoComplete", {
       xnLoaded: true,
@@ -14827,10 +15187,17 @@ var engine = {
     toRemove.forEach((n) => this.indices.delete(n));
     await Promise.all(toLoad.map(async (name) => {
       try {
-        const resp = await fetch(`${window.api}/autocomplete/${name}`, { credentials: "include" });
-        if (!resp.ok) throw new Error(`${resp.status}`);
-        const data = await resp.json();
-        this.indices.set(name, new TagIndex(data));
+        const requestStart = performance.now();
+        const resp = await authFetch(`${window.api}/autocomplete/${name}`);
+        const headersAt = performance.now();
+        if (!resp?.ok) throw new Error(`${resp?.status}`);
+        const text = await resp.text();
+        const bodyAt = performance.now();
+        const data = JSON.parse(text);
+        const jsonAt = performance.now();
+        const index = new TagIndex(data);
+        const indexAt = performance.now();
+        this.indices.set(name, index);
         if (data.categories) {
           Object.entries(data.categories).forEach(([id, cat]) => {
             const category = cat;
@@ -14839,7 +15206,15 @@ var engine = {
           });
         }
         const t1 = performance.now();
-        log("autoComplete", { loaded: name, tags: data.tags?.length || 0, time: Math.round(t1 - t0) });
+        log("autoComplete", {
+          loaded: name,
+          tags: data.tags?.length || 0,
+          time: Math.round(t1 - t0),
+          fetch: Math.round(headersAt - requestStart),
+          body: Math.round(bodyAt - headersAt),
+          json: Math.round(jsonAt - bodyAt),
+          index: Math.round(indexAt - jsonAt)
+        });
         timer(`autocompleteLoad:${name}`, t1 - t0);
       } catch (e) {
         log("autoComplete", { failed: name, error: e });
@@ -14862,33 +15237,38 @@ var engine = {
     return results.slice(0, limit);
   }
 };
-function getCurrentWord(textarea) {
-  const { value, selectionStart } = textarea;
-  if (selectionStart !== textarea.selectionEnd) return null;
+function getCurrentWord(input, splitOnSpaces = false) {
+  const { value, selectionStart, selectionEnd } = input;
+  if (selectionStart !== selectionEnd) return null;
   let wordStart = selectionStart;
   while (wordStart > 0) {
     const ch = value[wordStart - 1];
-    if (ch === "," || ch === "\n") break;
+    if (ch === "," || ch === "\n" || splitOnSpaces && /\s/.test(ch)) break;
     wordStart--;
   }
-  while (wordStart < selectionStart && value[wordStart] === " ") wordStart++;
+  while (wordStart < selectionStart && /\s/.test(value[wordStart])) wordStart++;
   const segment = value.slice(wordStart, selectionStart);
   const before = value.slice(0, selectionStart);
   const lastOpen = before.lastIndexOf("<");
   const lastClose = before.lastIndexOf(">");
-  if (lastOpen > lastClose && lastOpen >= wordStart) {
+  if (lastOpen > lastClose) {
     const inside = before.slice(lastOpen + 1);
     const colon = inside.indexOf(":");
-    if (colon < 0) {
-      return { word: "", start: lastOpen, end: selectionStart, mode: "lora" };
-    }
-    if (inside.slice(0, colon).toLowerCase() === "lora") {
+    if (colon >= 0 && inside.slice(0, colon).toLowerCase() === "lora") {
       return { word: inside.slice(colon + 1), start: lastOpen, end: selectionStart, mode: "lora" };
     }
-    return null;
+    if (lastOpen >= wordStart && colon < 0) {
+      return { word: "", start: lastOpen, end: selectionStart, mode: "lora" };
+    }
+    if (lastOpen >= wordStart) return null;
   }
-  if (segment.startsWith("__") && !segment.slice(2).includes("__")) {
-    return { word: segment.slice(2), start: wordStart, end: selectionStart, mode: "wildcard" };
+  const hardSeparator = Math.max(value.lastIndexOf(",", selectionStart - 1), value.lastIndexOf("\n", selectionStart - 1)) + 1;
+  const wildcardStart = splitOnSpaces ? before.lastIndexOf("__") : wordStart;
+  const wildcardAtBoundary = wildcardStart === hardSeparator || /\s/.test(value[wildcardStart - 1] ?? "");
+  const wildcardText = value.slice(wildcardStart, selectionStart);
+  if (splitOnSpaces && wildcardStart >= hardSeparator && wildcardAtBoundary && wildcardText.startsWith("__") && !wildcardText.slice(2).includes("__") || !splitOnSpaces && segment.startsWith("__") && !segment.slice(2).includes("__")) {
+    const start = splitOnSpaces ? wildcardStart : wordStart;
+    return { word: value.slice(start + 2, selectionStart), start, end: selectionStart, mode: "wildcard" };
   }
   if (segment.startsWith("@")) {
     return { word: segment.slice(1), start: wordStart, end: selectionStart, mode: "artist" };
@@ -14900,49 +15280,88 @@ var ARTIST_CATEGORY_ID = 1;
 function escapeParensForPrompt(name) {
   return name.replace(/([()])/g, "\\$1");
 }
-function insertExtraNetwork(textarea, item, kind) {
-  const info = getCurrentWord(textarea);
-  if (!info || info.mode !== kind) return;
-  const { value } = textarea;
-  const before = value.slice(0, info.start);
-  const after = value.slice(info.end);
-  let insertion;
-  if (kind === "lora") {
-    insertion = `<lora:${item.display ?? item.name}:1.0>`;
-  } else if (kind === "wildcard") {
-    insertion = `__${item.display ?? item.name}__`;
-  } else {
-    return;
-  }
-  textarea.value = before + insertion + after;
-  const cursorPos = before.length + insertion.length;
-  textarea.selectionStart = cursorPos;
-  textarea.selectionEnd = cursorPos;
-  if (typeof updateInput2 === "function") updateInput2(textarea);
+function createExtraNetworkEdit(info, item, kind) {
+  const insert = kind === "lora" ? `<lora:${item.display ?? item.name}:1.0>` : `__${item.display ?? item.name}__`;
+  return { from: info.start, to: info.end, insert, cursor: info.start + insert.length };
 }
-function insertTag(textarea, tagName, kind = "tag") {
-  const info = getCurrentWord(textarea);
-  if (!info || info.mode !== "tag" && info.mode !== "artist") return;
-  const { value } = textarea;
+function createTagEdit(value, info, tagName, kind) {
   const before = value.slice(0, info.start);
   const after = value.slice(info.end);
+  const trimmedBefore = before.trimEnd();
+  const trimmedAfter = after.trimStart();
   const useComma = window.opts?.autocomplete_append_comma ?? true;
-  const sep = useComma ? "," : "";
-  const needsSepBefore = before.length > 0 && before.trimEnd().length > 0 && !before.trimEnd().endsWith(",");
-  const prefix = needsSepBefore ? `${sep} ` : "";
-  let suffix = `${sep} `;
-  if (after.length > 0 && after.trimStart().startsWith(",")) suffix = " ";
+  const separator = useComma ? "," : "";
+  const needsSeparator = trimmedBefore.length > 0 && !trimmedBefore.endsWith(",");
+  const prefix = needsSeparator ? `${separator} ` : "";
+  const leadingSpace = trimmedBefore.length > 0 && (!needsSeparator || !separator) ? " " : "";
+  let suffix = `${separator} `;
+  if (after.length > 0 && trimmedAfter.startsWith(",")) suffix = " ";
   const keepUnderscores = window.opts?.autocomplete_keep_underscores ?? false;
   let body = tagName;
   if (kind !== "embed" && !keepUnderscores) body = body.replace(/_/g, " ");
   if (info.mode === "artist" && window.opts?.autocomplete_at_prefix_artist) body = `@${body}`;
   const insertion = `${prefix}${escapeParensForPrompt(body)}${suffix}`;
-  textarea.value = before.trimEnd() + (before.trimEnd().length > 0 ? " " : "") + insertion + after.trimStart();
-  const cursorPos = before.trimEnd().length + (before.trimEnd().length > 0 ? 1 : 0) + insertion.length;
-  textarea.selectionStart = cursorPos;
-  textarea.selectionEnd = cursorPos;
+  const from = trimmedBefore.length;
+  return {
+    from,
+    to: value.length - trimmedAfter.length,
+    insert: `${leadingSpace}${insertion}${trimmedAfter}`,
+    cursor: from + leadingSpace.length + insertion.length
+  };
+}
+function searchAutocomplete(info) {
+  if (info.mode === "lora") return xnEngine.searchLoras(info.word);
+  if (info.mode === "wildcard") return xnEngine.searchWildcards(info.word);
+  if (info.mode === "artist") return engine.searchAll(info.word).filter((tag) => tag.category === ARTIST_CATEGORY_ID);
+  return [...xnEngine.searchEmbeddings(info.word), ...engine.searchAll(info.word)];
+}
+function searchChatPrompt(value, selectionStart, selectionEnd) {
+  if (!active) return null;
+  const info = getCurrentWord({ value, selectionStart, selectionEnd }, true);
+  if (!info) return null;
+  const minChars = window.opts?.autocomplete_min_chars ?? 3;
+  let threshold = minChars;
+  if (info.mode === "lora" || info.mode === "wildcard") threshold = 0;
+  else if (info.mode === "artist") threshold = 1;
+  if (info.word.length < threshold) return null;
+  const options = searchAutocomplete(info).flatMap((item) => {
+    let kind = "tag";
+    if ("kind" in item) kind = item.kind;
+    let detail = kind;
+    if ("category" in item) detail = engine.categoryNames[item.category] ?? "";
+    const kindStyle = KIND_GLYPHS[kind];
+    let color = kindStyle.color ?? "#888";
+    if ("category" in item) color = engine.categoryColors[item.category] ?? color;
+    const edit = kind === "lora" || kind === "wildcard" ? createExtraNetworkEdit(info, item, kind) : createTagEdit(value, info, item.display ?? item.name, kind === "embed" ? "embed" : "tag");
+    const display = item.display ?? item.name;
+    const keepUnderscores = window.opts?.autocomplete_keep_underscores ?? false;
+    const label = kind !== "embed" && !keepUnderscores ? display.replace(/_/g, " ") : display;
+    const count = "count" in item && item.count > 0 ? formatCount(item.count) : "";
+    return [{ label, kind, detail, glyph: kindStyle.glyph, color, count, ...edit }];
+  });
+  return options.length > 0 ? { from: info.start, to: info.end, query: info.word, options } : null;
+}
+window.chatPromptAutocomplete = { search: searchChatPrompt };
+function applyTextareaEdit(textarea, edit) {
+  textarea.value = textarea.value.slice(0, edit.from) + edit.insert + textarea.value.slice(edit.to);
+  textarea.selectionStart = edit.cursor;
+  textarea.selectionEnd = edit.cursor;
   if (typeof updateInput2 === "function") updateInput2(textarea);
 }
+function insertExtraNetwork(textarea, item, kind) {
+  const info = getCurrentWord(textarea);
+  if (!info || info.mode !== kind) return;
+  applyTextareaEdit(textarea, createExtraNetworkEdit(info, item, kind));
+}
+function insertTag(textarea, tagName, kind = "tag") {
+  const info = getCurrentWord(textarea);
+  if (!info || info.mode !== "tag" && info.mode !== "artist") return;
+  applyTextareaEdit(textarea, createTagEdit(textarea.value, info, tagName, kind));
+}
+var AUTOCOMPLETE_ROW_HEIGHT = 32;
+var AUTOCOMPLETE_VISIBLE_ROWS = 8;
+var AUTOCOMPLETE_LIST_HEIGHT = AUTOCOMPLETE_ROW_HEIGHT * AUTOCOMPLETE_VISIBLE_ROWS + 8;
+var AUTOCOMPLETE_MAX_HEIGHT = AUTOCOMPLETE_LIST_HEIGHT + 2;
 var dropdown = {
   el: null,
   listEl: null,
@@ -15068,7 +15487,7 @@ var dropdown = {
     const cursorBottom = caretViewportY(this.textarea);
     const anchorY = Math.max(rect.top, Math.min(cursorBottom, rect.bottom));
     const spaceBelow = window.innerHeight - anchorY;
-    const dropHeight = Math.min(this.el.scrollHeight, 300);
+    const dropHeight = Math.min(this.el.scrollHeight, AUTOCOMPLETE_MAX_HEIGHT);
     if (spaceBelow >= dropHeight || spaceBelow >= anchorY - rect.top) {
       this.el.style.top = `${anchorY + 2}px`;
     } else {
@@ -15132,19 +15551,7 @@ function onInput(textarea) {
   }
   clearTimeout(debounceInput);
   debounceInput = setTimeout(() => {
-    let results;
-    if (info.mode === "lora") {
-      results = xnEngine.searchLoras(info.word);
-    } else if (info.mode === "wildcard") {
-      results = xnEngine.searchWildcards(info.word);
-    } else if (info.mode === "artist") {
-      results = engine.searchAll(info.word).filter((t) => t.category === ARTIST_CATEGORY_ID);
-    } else {
-      const tagResults = engine.searchAll(info.word);
-      const embedResults = xnEngine.searchEmbeddings(info.word);
-      results = [...embedResults, ...tagResults];
-    }
-    dropdown.show(results, textarea, info.word);
+    dropdown.show(searchAutocomplete(info), textarea, info.word);
   }, 150);
 }
 function onKeyDown(e) {
@@ -15272,13 +15679,14 @@ async function initAutocomplete() {
   log("autoComplete", { active, enabled });
   const style = document.createElement("style");
   style.textContent = `
-    .autocompleteResults { position: fixed; z-index: 9999; max-height: 300px; overflow-y: auto;
+    .autocompleteResults { position: fixed; z-index: 9999; max-height: ${AUTOCOMPLETE_MAX_HEIGHT}px; overflow-y: auto;
       background: var(--sd-main-background-color, var(--background-fill-primary, #1f2937));
       border: 1px solid var(--sd-input-border-color, var(--border-color-primary, #374151));
       border-radius: var(--sd-border-radius, 6px); box-shadow: 0 4px 16px rgba(0,0,0,0.4);
       font-size: 13px; scrollbar-width: thin; color: var(--body-text-color-subdued); }
-    .autocompleteResultsList { list-style: none; margin: 0; padding: 4px 0; }
-    .autocompleteResultsList > li { display: flex; align-items: center; padding: 6px 12px; cursor: pointer;
+    .autocompleteResultsList { list-style: none; margin: 0; max-height: ${AUTOCOMPLETE_LIST_HEIGHT}px; padding: 4px 0; }
+    .autocompleteResultsList > li { box-sizing: border-box; display: flex; align-items: center; height: ${AUTOCOMPLETE_ROW_HEIGHT}px;
+      min-height: ${AUTOCOMPLETE_ROW_HEIGHT}px; max-height: ${AUTOCOMPLETE_ROW_HEIGHT}px; overflow: hidden; padding: 6px 12px; cursor: pointer;
       gap: 8px; line-height: 1.4; transition: background 0.1s ease; border-bottom: 1px solid rgba(255,255,255,0.03); }
     .autocompleteResultsList > li:last-child { border-bottom: none; }
     .autocompleteResultsList > li:hover { background: var(--sd-panel-background-color, var(--input-background-fill-focus, #374151)); }
@@ -15415,6 +15823,15 @@ async function tooltipShowDelegated(e) {
 async function tooltipHideDelegated(e) {
   if (e.target.dataset && e.target.dataset.hint) tooltipHide(e);
 }
+function getElTitle(el2) {
+  let title = "";
+  for (const child of Array.from(el2.children)) {
+    const childText = child.textContent || "";
+    if (childText && childText !== title) title += " " + childText;
+  }
+  if (title.length === 0) title = el2.textContent || "";
+  return title.trim();
+}
 async function tooltipShow(e) {
   if (localeData.expandTimeout) {
     clearTimeout(localeData.expandTimeout);
@@ -15433,7 +15850,7 @@ async function tooltipShow(e) {
     `;
     let content = `
       <div class="tooltip-header">
-        <b>${e.target.textContent}</b>
+        <b>${getElTitle(e.target)}</b>
         ${e.target.dataset.longHint ? progressRing : ""}
       </div>
       <div class="separator"></div>
@@ -15497,16 +15914,16 @@ async function getLocaleData(desiredLocale = null) {
   log("getLocale", { lang: desiredLocale, locale: localeData.locale });
   let json = {};
   try {
-    let res = await fetch(`${window.subpath}/file=ui/locale/locale_${localeData.locale}.json`);
+    let res = await authFetch(`${window.subpath}/file=ui/locale/locale_${localeData.locale}.json`);
     if (!res || !res.ok) {
       localeData.locale = "en";
-      res = await fetch(`${window.subpath}/file=ui/locale/locale_${localeData.locale}.json`);
+      res = await authFetch(`${window.subpath}/file=ui/locale/locale_${localeData.locale}.json`);
     }
     json = await res.json();
   } catch {
   }
   try {
-    const res = await fetch(`${window.subpath}/file=ui/locale/override_${localeData.locale}.json`);
+    const res = await authFetch(`${window.subpath}/file=ui/locale/override_${localeData.locale}.json`);
     if (res && res.ok) json.override = await res.json();
   } catch {
   }
@@ -15562,8 +15979,13 @@ async function setHints() {
     let found;
     if (el2.id) found = localeData.data.find((l) => l.id && (l.id === el2.id || el2.id.endsWith(l.id)));
     if (!found) {
-      if (el2.dataset.original) found = localeData.data.find((l) => l.label.toLowerCase().trim() === el2.dataset.original.toLowerCase().trim());
-      else found = localeData.data.find((l) => l.label.toLowerCase().trim() === el2.textContent.toLowerCase().trim());
+      if (el2.dataset.original) {
+        const desired = el2.dataset.original.toLowerCase().trim();
+        if (desired.length > 0) found = localeData.data.find((l) => l.label.toLowerCase().trim() === desired);
+      } else {
+        const desired = el2.textContent.toLowerCase().trim();
+        if (desired.length > 0) found = localeData.data.find((l) => l.label.toLowerCase().trim() === desired);
+      }
     }
     if (found?.localized?.length > 0) {
       if (!el2.dataset.original) el2.dataset.original = el2.textContent;
@@ -15790,7 +16212,7 @@ var getStatus = async () => {
 Progress internal:
 ${JSON.stringify(data, null, 2)}`;
   }
-  res = await authFetch("./sdapi/v1/progress?skip_current_image=true", { method: "GET", headers });
+  res = await authFetch2("./sdapi/v1/progress?skip_current_image=true", { method: "GET", headers });
   if (res?.ok) {
     data = await res.json();
     log("progressAPI:", data);
@@ -15928,8 +16350,8 @@ async function createSplash() {
       <div id="splashLog" class="splash-log" style="position: fixed; bottom: 0; text-align: left; padding: 8vh 8px 8px 8px; font-size: 12px; width: 100%; background: linear-gradient(0deg, darkslategray, transparent); opacity: 50%;"></div>
     </div>`;
   document.body.insertAdjacentHTML("beforeend", splash);
-  const ok2 = await preloadImages();
-  if (!ok2) {
+  const ok = await preloadImages();
+  if (!ok) {
     removeSplash();
     return;
   }
@@ -15938,7 +16360,7 @@ async function createSplash() {
   if (splashEl) splashEl.insertAdjacentHTML("afterbegin", imgEl);
   monitorLogActive = true;
   monitorLog();
-  await authFetch(`${window.api}/motd`).then((res) => res.text()).then((text) => {
+  await authFetch2(`${window.api}/motd`).then((res) => res.text()).then((text) => {
     const clean = text.replace(/["]+/g, "");
     const boldMatch = clean.match(/<b>(.*?)<\/b>/);
     const boldText = boldMatch ? boldMatch[1] : clean;
@@ -15948,6 +16370,15 @@ async function createSplash() {
     if (motdEl) motdEl.innerHTML = clean;
   }).catch((err) => error(`getMOTD: ${err}`));
   log("loadGradioUi");
+  const splashMonitor = setInterval(() => {
+    const splashVisible = !!document.getElementById("splash");
+    if (splashVisible) {
+      log("splashVisible", { visible: true, elapsed: Math.round(performance.now() - appStartTime) });
+    } else {
+      log("splashVisible", { visible: false, elapsed: Math.round(performance.now() - appStartTime) });
+      clearInterval(splashMonitor);
+    }
+  }, 5e3);
 }
 window.onload = createSplash;
 
@@ -15966,25 +16397,56 @@ function addLegacyNotice() {
 window.api = "/sdapi/v1";
 window.subpath = "";
 var startupPromises = [];
-var ok = false;
+var optsReady = false;
+var initialized = false;
 async function waitForOpts() {
   const t0 = performance.now();
-  let t1 = performance.now();
+  let t1 = t0;
+  let polls = 0;
+  let optsFirstSeen = null;
+  let uiuxSeparatorFirstSeen = null;
+  let pollDelayTotal = 0;
+  let pollDelayMax = 0;
+  const diagnostics = () => ({
+    elapsed: Math.round(t1 - t0),
+    polls,
+    optsFirstSeen: optsFirstSeen === null ? null : Math.round(optsFirstSeen),
+    uiuxSeparatorFirstSeen: uiuxSeparatorFirstSeen === null ? null : Math.round(uiuxSeparatorFirstSeen),
+    pollDelayAverage: polls > 0 ? Math.round(pollDelayTotal / polls) : 0,
+    pollDelayMax: Math.round(pollDelayMax)
+  });
   while (true) {
-    if (t1 - t0 > 12e4) {
-      log("waitForOpts timeout");
+    if (t1 - t0 > 6e4) {
+      log("waitForOpts timeout", diagnostics());
       break;
     }
     if (window.opts && Object.keys(window.opts).length > 0) {
-      ok = window.opts.theme_type === "Modern" ? "uiux_separator_appearance" in window.opts : true;
-      if (ok) {
-        log("waitForOpts", Math.round(t1 - t0));
+      if (optsFirstSeen === null) {
+        optsFirstSeen = t1 - t0;
+        timer("waitForOpts:options", optsFirstSeen);
+      }
+      const hasUiuxSeparator = "uiux_separator_appearance" in window.opts;
+      if (hasUiuxSeparator && uiuxSeparatorFirstSeen === null) {
+        uiuxSeparatorFirstSeen = t1 - t0;
+        timer("waitForOpts:uiux-separator", uiuxSeparatorFirstSeen);
+      }
+      optsReady = window.opts.theme_type === "Modern" ? hasUiuxSeparator : true;
+      if (optsReady) {
+        log("waitForOpts", diagnostics());
         timer("waitForOpts", t1 - t0);
         break;
       }
     }
-    await sleep(100);
+    if (t1 - t0 > 15e3) {
+      log("waitForOpts delayed", Math.round(t1 - t0));
+    }
+    const sleepStart = performance.now();
+    await sleep(50);
     t1 = performance.now();
+    const pollDelay = t1 - sleepStart;
+    pollDelayTotal += pollDelay;
+    pollDelayMax = Math.max(pollDelayMax, pollDelay);
+    polls++;
   }
 }
 async function postStartup() {
@@ -16001,11 +16463,14 @@ async function updateSubpath() {
   log("API", { url: window.api });
 }
 async function initStartup() {
+  if (initialized) return;
+  initialized = true;
   const t0 = performance.now();
   log("initGradio", Math.round(t0 - appStartTime));
   timer("initGradio", t0 - appStartTime);
   log("initUi");
   if (window.setupLogger) await window.setupLogger();
+  log("loadInitialOpts", { loaded: loadInitialOpts() });
   startupPromises.push(initModels());
   startupPromises.push(getUIDefaults());
   startupPromises.push(initPromptChecker());
@@ -16022,18 +16487,17 @@ async function initStartup() {
   await waitForOpts();
   await updateSubpath();
   executeCallbacks(uiReadyCallbacks);
-  if (window.waitForUiReady) await window.waitForUiReady();
+  if (window.opts.theme_type.toLowerCase().startsWith("modern") && window.waitForUiReady) await window.waitForUiReady();
   startupPromises.push(Promise.resolve(initLogMonitor()));
-  startupPromises.push(Promise.resolve(initGallery()));
   startupPromises.push(Promise.resolve(setRefreshInterval()));
   startupPromises.push(Promise.resolve(setupExtraNetworks()));
-  startupPromises.push(Promise.resolve(initAutocomplete()));
   startupPromises.push(Promise.resolve(monitorConnection()));
   startupPromises.push(Promise.resolve(showNetworks()));
   startupPromises.push(Promise.resolve(setHints()));
   startupPromises.push(Promise.resolve(applyStyles()));
   startupPromises.push(Promise.resolve(initIndexDB()));
   startupPromises.push(Promise.resolve(initTableSorter()));
+  startupPromises.push(Promise.resolve(initAutocomplete()));
   if (window.opts.theme_type !== "Modern") addLegacyNotice();
   const t1 = performance.now();
   log("initStartup", Math.round(1e3 * (t1 - t0) / 1e6));
@@ -16045,6 +16509,9 @@ async function initStartup() {
 }
 onUiLoaded(initStartup);
 onUiReady(() => log("uiReady"));
+window.initStartup = initStartup;
+window.addEventListener("pageshow", (evt) => log("pageShow", evt));
+window.addEventListener("pagehide", (evt) => log("pageHide", evt));
 
 // ui/extensions.ts
 function extensions_apply(_extensionsDisabledList, _extensionsUpdateList, disableAll) {
@@ -16196,11 +16663,14 @@ String.prototype.format = function format(args) {
   return thisString;
 };
 var selectedURL = [];
-var selectedName = [];
+var selectedFileId = [];
 var selectedType = [];
 var selectedBase = [];
 var selectedModelId = [];
 var selectedVersionId = [];
+var currentModel = null;
+var precisionOrder = ["fp32", "bf16", "fp16", "fp8", "int8", "int4"];
+var companionTypes = ["VAE", "Text Encoder"];
 function clearModelDetails() {
   const el2 = gradioApp().getElementById("model-details") || gradioApp().getElementById("civitai_models_output") || gradioApp().getElementById("models_outcome");
   if (!el2) return;
@@ -16231,6 +16701,7 @@ var modelDetailsHTML = `
           <th>Type</th>
           <th>Base</th>
           <th>File</th>
+          <th>Variant</th>
           <th>Updated</th>
           <th>Size</th>
           <th>Availability</th>
@@ -16243,24 +16714,53 @@ var modelDetailsHTML = `
     </table>
   </div>
 `;
-var modelVersionsHTML = `
-  <tr>
-    <td>{url}</td>
-    <td>{name}</td>
-    <td>{type}</td>
-    <td>{base}</td>
-    <td>{file}</td>
-    <td>{mtime}</td>
-    <td>{size}</td>
-    <td>{availability}</td>
-    <td><div>{desc}</div></td>
-  </tr>
-`;
+function fileVariant(file) {
+  return file.metadata?.fp || file.metadata?.quantType || null;
+}
+function sortFiles(files) {
+  const isModel = (f) => f.type === "Model" || f.type === "Pruned Model";
+  const rank = (f) => {
+    const index = precisionOrder.indexOf((fileVariant(f) || "").toLowerCase());
+    return index < 0 ? precisionOrder.length : index;
+  };
+  return [...files].sort((a, b) => Number(isModel(b)) - Number(isModel(a)) || rank(a) - rank(b) || (b.size || 0) - (a.size || 0));
+}
+function escapeHTML(text) {
+  return text.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+}
+function versionRows(version, divider) {
+  const files = sortFiles(version.files);
+  const entries = files.length > 0 ? files : [null];
+  const border = divider ? ' style="border-top: 1px solid var(--sd-panel-border-color, #555)"' : "";
+  const span = entries.length > 1 ? ` rowspan="${entries.length}"` : "";
+  const versionCell = (content) => `<td${span}${border}>${content}</td>`;
+  return entries.map((file, i) => {
+    const first = i === 0;
+    const cell = (content) => `<td${first ? border : ""}>${content}</td>`;
+    const link = file ? `<div class="link" onclick="startCivitFileDownload(${version.id}, ${file.id})"> \u{F01DA} </div>` : "";
+    const name = file ? `<a href="${escapeHTML(file.url || "")}" target="_blank" rel="noopener noreferrer">${escapeHTML(file.name || "unknown")}</a>${file.primary ? ' <span title="Primary file">\u2605</span>' : ""}` : "unknown";
+    const variant = file ? [fileVariant(file), file.metadata?.size].filter(Boolean).join(" \xB7 ") : "";
+    const size = file?.size ? `${(file.size / 1024 / 1024 / 1024).toFixed(2)} GB` : "unknown";
+    const cells = [
+      cell(link),
+      first ? versionCell(escapeHTML(version.name || "unknown")) : "",
+      cell(escapeHTML(file?.type || "unknown")),
+      first ? versionCell(escapeHTML(version.base || "unknown")) : "",
+      cell(name),
+      cell(escapeHTML(variant || "-")),
+      first ? versionCell(new Date(version.mtime).toLocaleDateString()) : "",
+      cell(size),
+      first ? versionCell(escapeHTML(version.availability || "unknown")) : "",
+      first ? versionCell(`<div>${version.desc || "no description available"}</div>`) : ""
+    ];
+    return `<tr>${cells.join("")}</tr>`;
+  }).join("");
+}
 async function modelCardClick(id) {
   log("modelCardClick id", id);
   const el2 = gradioApp().getElementById("model-details") || gradioApp().getElementById("civitai_models_output") || gradioApp().getElementById("models_outcome");
   if (!el2) return;
-  const res = await authFetch(`${window.api}/civitai?model_id=${encodeURI(id)}`);
+  const res = await authFetch2(`${window.api}/civitai?model_id=${encodeURI(id)}`);
   if (!res || res.status !== 200) {
     error(`modelCardClick: id=${id} status=${res ? res.status : "unknown"}`);
     return;
@@ -16269,17 +16769,8 @@ async function modelCardClick(id) {
   log("modelCardClick data", dataArray);
   if (!dataArray || dataArray.length === 0) return;
   const data = dataArray[0];
-  const versionsHTML = data.versions.map((v) => modelVersionsHTML.format({
-    url: `<div class="link" onclick="startCivitDownload('${v.files[0]?.url}', '${v.files[0]?.name}', '${data.type}', '${v.base || ""}', ${data.id}, ${v.id})"> \u{F01DA} </div>`,
-    name: v.name || "unknown",
-    type: v.files[0]?.type || "unknown",
-    base: v.base || "unknown",
-    mtime: new Date(v.mtime).toLocaleDateString(),
-    availability: v.availability || "unknown",
-    size: v.files[0]?.size ? `${(v.files[0].size / 1024 / 1024).toFixed(2)} MB` : "unknown",
-    file: `<a href=${v.files[0]?.url} target="_blank" rel="noopener noreferrer">${v.files[0]?.name || "unknown"}</a>`,
-    desc: v.desc || "no description available"
-  })).join("");
+  currentModel = data;
+  const versionsHTML = data.versions.map((v, i) => versionRows(v, i > 0)).join("");
   const url2 = `<a href="${data.url}" target="_blank" rel="noopener noreferrer">${data.name || "unknown"}</a>`;
   const creator = `<a href="https://civitai.com/user/${data.creator}" target="_blank" rel="noopener noreferrer">${data.creator || "unknown"}</a>`;
   const images = data.versions.map((v) => v.images).flat().map((i) => i.url);
@@ -16299,48 +16790,36 @@ async function modelCardClick(id) {
   el2.innerHTML = modelHTML;
 }
 window.modelCardClick = modelCardClick;
-function startCivitDownload(url2, name, type, base, modelId, versionId) {
-  log("startCivitDownload", { url: url2, name, type, base, modelId, versionId });
-  selectedURL = [url2];
-  selectedName = [name];
-  selectedType = [type];
-  selectedBase = [base || ""];
-  selectedModelId = [modelId || 0];
-  selectedVersionId = [versionId || 0];
+function queueFiles(model, queued) {
+  selectedURL = queued.map(({ file }) => file.url || "");
+  selectedFileId = queued.map(({ file }) => file.id || 0);
+  selectedType = queued.map(({ file }) => (companionTypes.includes(file.type || "") ? file.type : model.type) || "");
+  selectedBase = queued.map(({ version }) => version.base || "");
+  selectedModelId = queued.map(() => model.id || 0);
+  selectedVersionId = queued.map(({ version }) => version.id || 0);
   const civitDownloadBtn = gradioApp().getElementById("civitai_download_btn");
   if (civitDownloadBtn) civitDownloadBtn.click();
 }
-window.startCivitDownload = startCivitDownload;
+function startCivitFileDownload(versionId, fileId) {
+  log("startCivitFileDownload", { versionId, fileId });
+  const version = currentModel?.versions.find((v) => v.id === versionId);
+  const file = version?.files.find((f) => f.id === fileId);
+  if (!currentModel || !version || !file) return;
+  queueFiles(currentModel, [{ version, file }]);
+}
+window.startCivitFileDownload = startCivitFileDownload;
 function startCivitAllDownload(evt) {
   log("startCivitAllDownload", evt);
-  const table = gradioApp().getElementById("model-versions-table");
-  if (!table) return;
-  const versions = table.querySelectorAll("tr");
-  selectedURL = [];
-  selectedName = [];
-  selectedType = [];
-  selectedBase = [];
-  selectedModelId = [];
-  selectedVersionId = [];
-  for (const version of versions) {
-    const parsed = version.querySelector("td:nth-child(1) div")?.getAttribute("onclick")?.match(/startCivitDownload\('([^']+)', '([^']+)', '([^']+)', '([^']*)', (\d+), (\d+)\)/);
-    if (!parsed || parsed.length < 7) continue;
-    selectedURL.push(parsed[1]);
-    selectedName.push(parsed[2]);
-    selectedType.push(parsed[3]);
-    selectedBase.push(parsed[4]);
-    selectedModelId.push(parseInt(parsed[5], 10));
-    selectedVersionId.push(parseInt(parsed[6], 10));
-  }
-  const civitDownloadBtn = gradioApp().getElementById("civitai_download_btn");
-  if (civitDownloadBtn) civitDownloadBtn.click();
+  if (!currentModel) return;
+  const queued = currentModel.versions.map((version) => ({ version, file: version.files.find((f) => f.primary) || version.files[0] })).filter((entry) => !!entry.file);
+  queueFiles(currentModel, queued);
 }
 window.startCivitAllDownload = startCivitAllDownload;
-function downloadCivitModel(modelUrl, modelName, modelType, modelBase, mId, vId, modelPath, civitToken, innerHTML) {
-  log("downloadCivitModel", { modelUrl, modelName, modelType, modelBase, mId, vId, modelPath, civitToken });
+function downloadCivitModel(modelUrl, fileId, modelType, modelBase, mId, vId, modelPath, civitToken, innerHTML) {
+  log("downloadCivitModel", { modelUrl, fileId, modelType, modelBase, mId, vId, modelPath, civitToken });
   const el2 = gradioApp().getElementById("civitai_models_output") || gradioApp().getElementById("models_outcome");
   const currentHTML = el2?.innerHTML || "";
-  return [selectedURL, selectedName, selectedType, selectedBase, selectedModelId, selectedVersionId, modelPath, civitToken, currentHTML];
+  return [selectedURL, selectedFileId, selectedType, selectedBase, selectedModelId, selectedVersionId, modelPath, civitToken, currentHTML];
 }
 window.downloadCivitModel = downloadCivitModel;
 var civitMutualExcludeBound = false;
@@ -16448,9 +16927,9 @@ var Timesheet = class {
 // ui/history.ts
 var inferenceTypes = ["inference", "vae", "te"];
 var ioTypes = ["load", "save"];
-function refreshHistory() {
+async function refreshHistory() {
   log("refreshHistory");
-  authFetch(`${window.api}/history`, { priority: "low" }).then((res) => {
+  authFetch2(`${window.api}/history`, { priority: "low" }).then((res) => {
     if (!res) return;
     const timeline = document.getElementById("history_timeline");
     const table = document.getElementById("history_table");
@@ -16499,6 +16978,70 @@ function refreshHistory() {
   });
 }
 window.refreshHistory = refreshHistory;
+
+// ui/storage.ts
+var types = ["Images", "Videos", "Models", "Data", "Cache", "Code", "Other"];
+function buildTable(type, data) {
+  const totalSize = data.reduce((acc, entry) => acc + entry.size, 0);
+  const totalLoc = data.length;
+  const totalFiles = data.reduce((acc, entry) => acc + entry.nfiles, 0);
+  const totalFolders = data.reduce((acc, entry) => acc + entry.nfolders, 0);
+  let title = `Locations: ${totalLoc}
+Total Size: ${(totalSize / (1024 * 1024)).toLocaleString(void 0, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} MB
+Total Files: ${totalFiles}
+Total Folders: ${totalFolders}
+`;
+  let html = `<h2 title="${title}">${type}</h2><table><tbody>`;
+  for (const entry of data) {
+    if (entry.size === 0) continue;
+    const size = (entry.size / (1024 * 1024)).toLocaleString(void 0, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + " MB";
+    const mtime = entry.mtime > 0 ? new Date(entry.mtime * 1e3).toLocaleString() : "";
+    title = `Type: ${entry.type}
+Name: ${entry.name}
+Size: ${size}
+Last modified: ${mtime}
+`;
+    title += `Folders: ${entry.folders.join(", ")}
+Resolved paths: ${entry.paths.join(", ")}
+`;
+    title += `Subfolders: ${entry.nfolders}
+Files: ${entry.nfiles}
+Symlinks: ${entry.nsymlinks}
+Errors: ${entry.nerrors}
+`;
+    title += `Time to scan: ${entry.time.toFixed(3)} seconds`;
+    const perc = Math.round(entry.size / totalSize * 100);
+    const color = `rgb(${perc}, 50, 80)`;
+    const css = `background: linear-gradient(to right, ${color} ${perc}%, transparent ${perc}%);`;
+    html += `<tr title="${title}"><td style="${css}">${entry.name}</td><td>${size}</td><td>${mtime}</td></tr>`;
+  }
+  html += "</tbody></table>";
+  return html;
+}
+async function refreshStorage(storageTypes) {
+  log("refreshStorage", storageTypes);
+  authFetch2(`${window.api}/storage?types=${storageTypes.join(",")}`, { priority: "low" }).then((res) => {
+    if (!res) return;
+    const timeline = document.getElementById("storage_timeline");
+    const table = document.getElementById("storage_table");
+    if (!timeline || !table) return;
+    timeline.innerHTML = "";
+    res.json().then((rawData) => {
+      const data = rawData;
+      if (!data || !data.length) {
+        table.innerHTML = "<p>No storage data available.</p>";
+        return;
+      }
+      table.innerHTML = "";
+      if (storageTypes.includes("All")) storageTypes = types;
+      for (const type of storageTypes) {
+        const typeData = data.filter((entry) => entry.type === type);
+        if (typeData.length > 0) table.innerHTML += buildTable(type, typeData);
+      }
+    });
+  });
+}
+window.refreshStorage = refreshStorage;
 
 // ui/aspectRatioOverlay.ts
 var currentWidth = null;
@@ -16629,15 +17172,43 @@ function pairOf(arEl) {
   }
   return null;
 }
+function getNearestAspectRatio(width, height, maxPixelTolerance = 8) {
+  const STANDARD_RATIOS = [
+    { label: "1:1", ratio: 1 / 1 },
+    { label: "4:3", ratio: 4 / 3 },
+    { label: "3:2", ratio: 3 / 2 },
+    { label: "16:9", ratio: 16 / 9 },
+    { label: "16:10", ratio: 16 / 10 },
+    { label: "21:9", ratio: 64 / 27 },
+    // standard cinematic 21:9 ratio is actually 64/27
+    { label: "2:3", ratio: 2 / 3 },
+    { label: "3:4", ratio: 3 / 4 },
+    { label: "9:16", ratio: 9 / 16 },
+    { label: "10:16", ratio: 10 / 16 },
+    { label: "9:21", ratio: 27 / 64 }
+  ];
+  const targetRatio = width / height;
+  const closest = STANDARD_RATIOS.reduce((prev, curr) => Math.abs(curr.ratio - targetRatio) < Math.abs(prev.ratio - targetRatio) ? curr : prev);
+  const expectedWidth = height * closest.ratio;
+  const expectedHeight = width / closest.ratio;
+  const widthDiff = Math.abs(width - expectedWidth);
+  const heightDiff = Math.abs(height - expectedHeight);
+  if (widthDiff <= maxPixelTolerance || heightDiff <= maxPixelTolerance) return closest.label;
+  const ratio = (width / height).toFixed(2);
+  return `${ratio}:1`;
+}
 function settle(arEl, source) {
   const ar = parseAR(arValue(arEl));
-  if (!ar) return;
   const pair = pairOf(arEl);
   if (!pair) return;
-  const [rw, rh] = ar;
-  busy.add(arEl);
-  if (source === "height") writeValue(pair.width, readValue(pair.height) * rw / rh);
-  else writeValue(pair.height, readValue(pair.width) * rh / rw);
+  if (ar) {
+    const [rw, rh] = ar;
+    busy.add(arEl);
+    if (source === "height") writeValue(pair.width, readValue(pair.height) * rw / rh);
+    else writeValue(pair.height, readValue(pair.width) * rh / rw);
+  }
+  const span = arEl.querySelector("span");
+  if (span) span.innerText = getNearestAspectRatio(readValue(pair.width), readValue(pair.height));
   busy.delete(arEl);
 }
 function schedule(arEl, source, delay2) {
@@ -16664,6 +17235,9 @@ function setupResolutionLock() {
     if (!pair) return;
     bind(arEl, pair.width, "width");
     bind(arEl, pair.height, "height");
+    arEl.querySelectorAll("span").forEach((el2) => {
+      if (el2) el2.innerText = "";
+    });
     arEl.querySelectorAll("input").forEach((el2) => {
       if (!(el2 instanceof HTMLInputElement) || el2.classList.contains("ar-lock-bound")) return;
       el2.classList.add("ar-lock-bound");
@@ -19187,7 +19761,7 @@ async function updateGPU() {
   const gpuTable = document.getElementById("gpu-table");
   if (!gpuEl || !gpuTable) return;
   try {
-    const res = await authFetch(`${window.api}/gpu-smi`);
+    const res = await authFetch2(`${window.api}/gpu-smi`);
     if (!res || !res.ok) {
       clearInterval(gpuInterval);
       gpuEl.style.display = "none";

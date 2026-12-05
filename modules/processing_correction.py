@@ -7,12 +7,10 @@ import os
 import torch
 from modules import devices
 from modules.logger import log
-from modules.vae import sd_vae_taesd
 
 
 debug_enabled = os.environ.get('SD_HDR_DEBUG', None) is not None
 debug = log.trace if debug_enabled else lambda *args, **kwargs: None
-debug('Trace: HDR')
 
 
 def sharpen_tensor(tensor, ratio=0):
@@ -69,7 +67,8 @@ def get_color(colorstr):
         colorstr = "#000000"
     rgb = torch.tensor(tuple(int(colorstr.lstrip('#')[i:i + 2], 16) for i in (0, 2, 4))).to(dtype=torch.float32)
     rgb = (rgb / 255).unsqueeze(-1).unsqueeze(-1).repeat(1, 64, 64).to(dtype=devices.dtype, device=devices.device)
-    color = sd_vae_taesd.encode(rgb).squeeze(0)[0:3, 5, 5]
+    from modules.processing_vae import full_vae_encode
+    color = full_vae_encode(rgb).squeeze(0)[0:3, 5, 5]
     return color
 
 
@@ -155,7 +154,10 @@ def _unpack_latents(latents, pipe, p):
         height = getattr(p, 'height', 1024)
     if hasattr(pipe, '_unpack_latents') and hasattr(pipe, 'vae_scale_factor'):
         # Flux 1 / Bria: use pipeline's own unpack method
-        unpacked = pipe._unpack_latents(latents, height, width, vae_scale)  # pylint: disable=protected-access
+        try:
+            unpacked = pipe._unpack_latents(latents, height, width, vae_scale)  # pylint: disable=protected-access
+        except Exception:
+            unpacked = pipe._unpack_latents(latents, height, width)  # pylint: disable=protected-access # pythoning ask-for-forgiveness if method does not support vae_scale_factor
         return unpacked, 'flux1'
     if hasattr(pipe, '_unpatchify_latents'):
         # Flux 2: manual reshape [B, seq_len, patch_channels] -> [B, C, H, W]

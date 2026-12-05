@@ -94,10 +94,17 @@ def get_sdnq_devices(mode="pre"):
     return quantization_device, return_device
 
 
-def create_sdnq_config(kwargs = None, allow: bool = True, module: str = 'Model', weights_dtype: str | None = None, quantized_matmul_dtype: str | None = None, modules_to_not_convert: list | None = None, modules_dtype_dict: dict | None = None):
+def create_sdnq_config(kwargs = None,
+                       allow: bool = True,
+                       module: str = 'Model',
+                       weights_dtype: str | None = None,
+                       quantized_matmul_dtype: str | None = None,
+                       modules_to_not_convert: list | None = None,
+                       modules_dtype_dict: dict | None = None,
+                      ):
     from modules import shared
     if allow and (shared.opts.sdnq_quantize_mode in {'pre', 'auto'}) and (module == 'any' or module in shared.opts.sdnq_quantize_weights):
-        from modules.sdnq import SDNQConfig
+        from sdnq import SDNQConfig
 
         if weights_dtype is None:
             if module in {"TE", "LLM"} and shared.opts.sdnq_quantize_weights_mode_te not in {"Same as model", "default"}:
@@ -147,14 +154,18 @@ def create_sdnq_config(kwargs = None, allow: bool = True, module: str = 'Model',
 
         sdnq_config = SDNQConfig(
             weights_dtype=weights_dtype,
+            scale_dtype=shared.opts.sdnq_quantize_scale_mode,
             quantized_matmul_dtype=quantized_matmul_dtype,
             hadamard_group_size=shared.opts.sdnq_hadamard_group_size,
             group_size=shared.opts.sdnq_group_size,
             svd_rank=shared.opts.sdnq_svd_rank,
             svd_steps=shared.opts.sdnq_svd_steps,
+            codebook_steps=shared.opts.sdnq_codebook_steps,
             dynamic_loss_threshold=shared.opts.sdnq_dynamic_loss_threshold,
             use_svd=shared.opts.sdnq_use_svd,
             use_hadamard=shared.opts.sdnq_use_hadamard,
+            use_codebook=shared.opts.sdnq_use_codebook,
+            use_codebook_scale=shared.opts.sdnq_use_codebook_scale,
             quant_conv=shared.opts.sdnq_quantize_conv_layers,
             quant_embedding=shared.opts.sdnq_quantize_embedding_layers,
             use_quantized_matmul=use_quantized_matmul,
@@ -169,9 +180,11 @@ def create_sdnq_config(kwargs = None, allow: bool = True, module: str = 'Model',
         )
         svd = f'{shared.opts.sdnq_use_svd} rank={shared.opts.sdnq_svd_rank} steps={shared.opts.sdnq_svd_steps}' if shared.opts.sdnq_use_svd else f'{shared.opts.sdnq_use_svd}'
         hadamard = f'{shared.opts.sdnq_use_hadamard} group={shared.opts.sdnq_hadamard_group_size}' if shared.opts.sdnq_use_hadamard else f'{shared.opts.sdnq_use_hadamard}'
-        log.debug(f'Quantization: module="{module}" type=sdnq mode=pre dtype={weights_dtype} svd={svd} hadamard={hadamard} dynamic={shared.opts.sdnq_use_dynamic_quantization} group={shared.opts.sdnq_group_size} loss={shared.opts.sdnq_dynamic_loss_threshold} matmul_dtype={quantized_matmul_dtype_log} matmul_quant={use_quantized_matmul} matmul_conv={shared.opts.sdnq_use_quantized_matmul_conv} quant_conv={shared.opts.sdnq_quantize_conv_layers} quant_embed={shared.opts.sdnq_quantize_embedding_layers} fp32={shared.opts.sdnq_dequantize_fp32} device={quantization_device} return={return_device} gpu={shared.opts.sdnq_quantize_with_gpu} map={shared.opts.device_map}')
+        codebook = f'{shared.opts.sdnq_use_codebook} steps={shared.opts.sdnq_codebook_steps}' if shared.opts.sdnq_use_codebook else f'{shared.opts.sdnq_use_codebook}'
+        log.debug(f'Quantization: module="{module}" type=sdnq mode=pre dtype={weights_dtype} scale_dtype={shared.opts.sdnq_quantize_scale_mode} svd={svd} hadamard={hadamard} codebook={codebook} codebook_scale={shared.opts.sdnq_use_codebook_scale} dynamic={shared.opts.sdnq_use_dynamic_quantization} group={shared.opts.sdnq_group_size} loss={shared.opts.sdnq_dynamic_loss_threshold} matmul_dtype={quantized_matmul_dtype_log} matmul_quant={use_quantized_matmul} matmul_conv={shared.opts.sdnq_use_quantized_matmul_conv} quant_conv={shared.opts.sdnq_quantize_conv_layers} quant_embed={shared.opts.sdnq_quantize_embedding_layers} fp32={shared.opts.sdnq_dequantize_fp32} device={quantization_device} return={return_device} gpu={shared.opts.sdnq_quantize_with_gpu} map={shared.opts.device_map}')
         if len(modules_to_not_convert) > 0 or modules_dtype_dict:
-            log.debug(f'Quantization: module={module} type=sdnq skip_modules={modules_to_not_convert} modules_dtype_dict={modules_dtype_dict}')
+            if debug:
+                log.debug(f'Quantization: module="{module}" type=sdnq skip_modules={modules_to_not_convert} modules_dtype_dict={modules_dtype_dict}')
         if kwargs is None:
             return sdnq_config
         else:
@@ -190,6 +203,8 @@ def check_quant(module: str = ''):
 def check_nunchaku(module: str = ''):
     from modules import shared
     if 'nunchaku' not in shared.opts.sd_model_checkpoint.lower():
+        return False
+    if 'nunchaku-lite' in shared.opts.sd_model_checkpoint.lower():
         return False
     base_path = shared.opts.sd_model_checkpoint.split('+')[0]
     for v in shared.reference_models.values():
@@ -216,7 +231,12 @@ def create_config(kwargs = None, allow: bool = True, module: str = 'Model', modu
         kwargs = {}
     if module == 'Model' and dont_quant():
         return kwargs
-    kwargs = create_sdnq_config(kwargs, allow=allow, module=module, modules_to_not_convert=modules_to_not_convert, modules_dtype_dict=modules_dtype_dict)
+    kwargs = create_sdnq_config(kwargs,
+                                allow=allow,
+                                module=module,
+                                modules_to_not_convert=modules_to_not_convert,
+                                modules_dtype_dict=modules_dtype_dict
+                               )
     if kwargs is not None and 'quantization_config' in kwargs:
         if debug:
             log.trace(f'Quantization: type=sdnq config={kwargs.get("quantization_config", None)}')
@@ -349,7 +369,7 @@ def apply_layerwise(sd_model, quiet:bool=False):
 def sdnq_quantize_model(model, op=None, sd_model=None, do_gc: bool = True, weights_dtype: str | None = None, quantized_matmul_dtype: str | None = None, modules_to_not_convert: list | None = None, modules_dtype_dict: dict | None = None):
     global quant_last_model_name, quant_last_model_device # pylint: disable=global-statement
     from modules import devices, shared, timer
-    from modules.sdnq import sdnq_post_load_quant
+    from sdnq import sdnq_post_load_quant
 
     if (
         hasattr(model, "quantization_config")
@@ -411,14 +431,18 @@ def sdnq_quantize_model(model, op=None, sd_model=None, do_gc: bool = True, weigh
     model = sdnq_post_load_quant(
         model,
         weights_dtype=weights_dtype,
+        scale_dtype=shared.opts.sdnq_quantize_scale_mode,
         quantized_matmul_dtype=quantized_matmul_dtype,
         hadamard_group_size=shared.opts.sdnq_hadamard_group_size,
         group_size=shared.opts.sdnq_group_size,
         svd_rank=shared.opts.sdnq_svd_rank,
         svd_steps=shared.opts.sdnq_svd_steps,
+        codebook_steps=shared.opts.sdnq_codebook_steps,
         dynamic_loss_threshold=shared.opts.sdnq_dynamic_loss_threshold,
         use_svd=shared.opts.sdnq_use_svd,
         use_hadamard=shared.opts.sdnq_use_hadamard,
+        use_codebook=shared.opts.sdnq_use_codebook,
+        use_codebook_scale=shared.opts.sdnq_use_codebook_scale,
         quant_conv=shared.opts.sdnq_quantize_conv_layers,
         quant_embedding=shared.opts.sdnq_quantize_embedding_layers,
         use_quantized_matmul=use_quantized_matmul,
@@ -434,7 +458,7 @@ def sdnq_quantize_model(model, op=None, sd_model=None, do_gc: bool = True, weigh
     )
 
     t1 = time.time()
-    timer.load.add('sdnq', t1 - t0)
+    timer.load.add('sdnq', t1 - t0, include_total=False)
 
     if op is not None and shared.opts.sdnq_quantize_shuffle_weights:
         if quant_last_model_name is not None:
@@ -462,7 +486,7 @@ def sdnq_quantize_model(model, op=None, sd_model=None, do_gc: bool = True, weigh
         model = model.to(devices.cpu)
     if do_gc:
         devices.torch_gc(force=True, reason='sdnq')
-    log.debug(f'Quantization: module="{op if op is not None else model.__class__}" type=sdnq mode=post dtype={weights_dtype} matmul_dtype={quantized_matmul_dtype_log} matmul={use_quantized_matmul} svd={shared.opts.sdnq_use_svd} hadamard={shared.opts.sdnq_use_hadamard} dynamic={shared.opts.sdnq_use_dynamic_quantization}:group={shared.opts.sdnq_group_size}:hadamard_group={shared.opts.sdnq_hadamard_group_size}:rank={shared.opts.sdnq_svd_rank}:steps={shared.opts.sdnq_svd_steps}:loss={shared.opts.sdnq_dynamic_loss_threshold} matmul_conv={shared.opts.sdnq_use_quantized_matmul_conv} quant_conv={shared.opts.sdnq_quantize_conv_layers} quant_embedding={shared.opts.sdnq_quantize_embedding_layers} fp32={shared.opts.sdnq_dequantize_fp32} gpu={shared.opts.sdnq_quantize_with_gpu} device={quantization_device} return={return_device} map={shared.opts.device_map} non_blocking={shared.opts.diffusers_offload_nonblocking} modules_skip={modules_to_not_convert} modules_dtype={modules_dtype_dict}')
+    log.debug(f'Quantization: module="{op if op is not None else model.__class__}" type=sdnq mode=post dtype={weights_dtype} scale_dtype={shared.opts.sdnq_quantize_scale_mode} matmul_dtype={quantized_matmul_dtype_log} matmul={use_quantized_matmul} svd={shared.opts.sdnq_use_svd} hadamard={shared.opts.sdnq_use_hadamard} codebook={shared.opts.sdnq_use_codebook} codebook_scale={shared.opts.sdnq_use_codebook_scale} dynamic={shared.opts.sdnq_use_dynamic_quantization}:group={shared.opts.sdnq_group_size}:hadamard_group={shared.opts.sdnq_hadamard_group_size}:rank={shared.opts.sdnq_svd_rank}:steps={shared.opts.sdnq_svd_steps}:loss={shared.opts.sdnq_dynamic_loss_threshold} matmul_conv={shared.opts.sdnq_use_quantized_matmul_conv} quant_conv={shared.opts.sdnq_quantize_conv_layers} quant_embedding={shared.opts.sdnq_quantize_embedding_layers} fp32={shared.opts.sdnq_dequantize_fp32} gpu={shared.opts.sdnq_quantize_with_gpu} device={quantization_device} return={return_device} map={shared.opts.device_map} non_blocking={shared.opts.diffusers_offload_nonblocking} modules_skip={modules_to_not_convert} modules_dtype={modules_dtype_dict}')
     return model
 
 

@@ -1,4 +1,27 @@
 {
+  "SDXL Base Nunchaku SVDQuant": {
+    "path": "stabilityai/stable-diffusion-xl-base-1.0",
+    "subfolder": "nunchaku",
+    "preview": "stabilityai--stable-diffusion-xl-base-1.0.jpg",
+    "desc": "Nunchaku SVDQuant quantization of SDXL Base 1.0 UNet with INT4 and SVD rank 32",
+    "nunchaku": [
+      "Model"
+    ],
+    "size": 32.0,
+    "date": "2023 July"
+  },
+  "SDXL Turbo Nunchaku SVDQuant": {
+    "path": "stabilityai/sdxl-turbo",
+    "subfolder": "nunchaku",
+    "preview": "stabilityai--sdxl-turbo.jpg",
+    "desc": "Nunchaku SVDQuant quantization of SDXL Turbo UNet with INT4 and SVD rank 32",
+    "nunchaku": [
+      "Model"
+    ],
+    "extras": "sampler: Default, cfg_scale: 1.0, steps: 4",
+    "size": 19.38,
+    "date": "2023 November"
+  },
   "FLUX.1-Dev Nunchaku SVDQuant": {
     "path": "black-forest-labs/FLUX.1-dev",
     "subfolder": "nunchaku",
@@ -23,30 +46,6 @@
     "extras": "sampler: Default, cfg_scale: 1.0, steps: 4",
     "size": 31.41,
     "date": "2024 July"
-  },
-  "FLUX.1-Kontext Nunchaku SVDQuant": {
-    "path": "black-forest-labs/FLUX.1-Kontext-dev",
-    "subfolder": "nunchaku",
-    "preview": "black-forest-labs--FLUX.1-Kontext-dev.jpg",
-    "desc": "Nunchaku SVDQuant quantization of FLUX.1-Kontext-dev transformer with INT4 and SVD rank 32",
-    "nunchaku": [
-      "Model",
-      "TE"
-    ],
-    "size": 31.42,
-    "date": "2025 May"
-  },
-  "FLUX.1-Krea Nunchaku SVDQuant": {
-    "path": "black-forest-labs/FLUX.1-Krea-dev",
-    "subfolder": "nunchaku",
-    "preview": "black-forest-labs--FLUX.1-Krea-dev.jpg",
-    "desc": "Nunchaku SVDQuant quantization of FLUX.1-Krea-dev transformer with INT4 and SVD rank 32",
-    "nunchaku": [
-      "Model",
-      "TE"
-    ],
-    "size": 31.42,
-    "date": "2025 July"
   },
   "FLUX.1-Fill Nunchaku SVDQuant": {
     "path": "black-forest-labs/FLUX.1-Fill-dev",
@@ -74,6 +73,17 @@
     "size": 40.68,
     "date": "2024 November"
   },
+  "Sana 1.6B 1k Nunchaku SVDQuant": {
+    "path": "Efficient-Large-Model/Sana_1600M_1024px_BF16_diffusers",
+    "subfolder": "nunchaku",
+    "preview": "Efficient-Large-Model--Sana_1600M_1024px_diffusers.jpg",
+    "desc": "Nunchaku SVDQuant quantization of Sana 1.6B 1024px transformer with INT4 and SVD rank 32",
+    "nunchaku": [
+      "Model"
+    ],
+    "size": 22.22,
+    "date": "2024 December"
+  },
   "Shuttle Jaguar Nunchaku SVDQuant": {
     "path": "shuttleai/shuttle-jaguar",
     "subfolder": "nunchaku",
@@ -85,6 +95,30 @@
     ],
     "size": 31.41,
     "date": "2025 January"
+  },
+  "FLUX.1-Kontext Nunchaku SVDQuant": {
+    "path": "black-forest-labs/FLUX.1-Kontext-dev",
+    "subfolder": "nunchaku",
+    "preview": "black-forest-labs--FLUX.1-Kontext-dev.jpg",
+    "desc": "Nunchaku SVDQuant quantization of FLUX.1-Kontext-dev transformer with INT4 and SVD rank 32",
+    "nunchaku": [
+      "Model",
+      "TE"
+    ],
+    "size": 31.42,
+    "date": "2025 May"
+  },
+  "FLUX.1-Krea Nunchaku SVDQuant": {
+    "path": "black-forest-labs/FLUX.1-Krea-dev",
+    "subfolder": "nunchaku",
+    "preview": "black-forest-labs--FLUX.1-Krea-dev.jpg",
+    "desc": "Nunchaku SVDQuant quantization of FLUX.1-Krea-dev transformer with INT4 and SVD rank 32",
+    "nunchaku": [
+      "Model",
+      "TE"
+    ],
+    "size": 31.42,
+    "date": "2025 July"
   },
   "Qwen-Image Nunchaku SVDQuant": {
     "path": "Qwen/Qwen-Image",
@@ -167,17 +201,6 @@
     "size": 53.74,
     "date": "2025 September"
   },
-  "Sana 1.6B 1k Nunchaku SVDQuant": {
-    "path": "Efficient-Large-Model/Sana_1600M_1024px_BF16_diffusers",
-    "subfolder": "nunchaku",
-    "preview": "Efficient-Large-Model--Sana_1600M_1024px_diffusers.jpg",
-    "desc": "Nunchaku SVDQuant quantization of Sana 1.6B 1024px transformer with INT4 and SVD rank 32",
-    "nunchaku": [
-      "Model"
-    ],
-    "size": 22.22,
-    "date": "2024 December"
-  },
   "Z-Image-Turbo Nunchaku SVDQuant": {
     "path": "Tongyi-MAI/Z-Image-Turbo",
     "subfolder": "nunchaku",
@@ -190,27 +213,94 @@
     "size": 30.58,
     "date": "2025 November"
   },
-  "SDXL Base Nunchaku SVDQuant": {
-    "path": "stabilityai/stable-diffusion-xl-base-1.0",
-    "subfolder": "nunchaku",
-    "preview": "stabilityai--stable-diffusion-xl-base-1.0.jpg",
-    "desc": "Nunchaku SVDQuant quantization of SDXL Base 1.0 UNet with INT4 and SVD rank 32",
-    "nunchaku": [
-      "Model"
-    ],
-    "size": 32.0,
-    "date": "2023 July"
+  "Z-Image-Turbo Nunchaku-Lite": {
+    "path": "lite-infer/z-image-turbo-nunchaku-lite-int4_r32-bnb4-text-encoder",
+    "preview": "Tongyi-MAI--Z-Image-Turbo.jpg",
+    "extras": "sampler: Default, cfg_scale: 1.0, steps: 9",
+    "desc": "Nunchaku-Lite quantization using precompiled Kernels",
+    "size": 6.17,
+    "date": "2026 July"
   },
-  "SDXL Turbo Nunchaku SVDQuant": {
-    "path": "stabilityai/sdxl-turbo",
-    "subfolder": "nunchaku",
-    "preview": "stabilityai--sdxl-turbo.jpg",
-    "desc": "Nunchaku SVDQuant quantization of SDXL Turbo UNet with INT4 and SVD rank 32",
-    "nunchaku": [
-      "Model"
-    ],
-    "extras": "sampler: Default, cfg_scale: 1.0, steps: 4",
-    "size": 19.38,
-    "date": "2023 November"
+  "Baidu ERNIE-Image Nunchaku-Lite": {
+    "path": "lite-infer/ERNIE-Image-Turbo-nunchaku-lite-int4-bnb4-text-encoder",
+    "preview": "baidu--ERNIE-Image.jpg",
+    "extras": "sampler: Default, cfg_scale: 4.0, steps: 50",
+    "desc": "Nunchaku-Lite quantization using precompiled Kernels",
+    "size": 6.88,
+    "date": "2026 July"
+  },
+  "BFL FLUX.1 Dev Nunchaku-Lite": {
+    "path": "lite-infer/flux.1-dev-nunchaku-lite-int4_r32-bnb4-text-encoder",
+    "preview": "black-forest-labs--FLUX.1-dev.jpg",
+    "extras": "sampler: Default, cfg_scale: 3.5",
+    "desc": "Nunchaku-Lite quantization using precompiled Kernels",
+    "size": 10.97,
+    "date": "2026 July"
+  },
+  "BFL FLUX.1 Schnell Nunchaku-Lite": {
+    "path": "lite-infer/flux.1-schnell-nunchaku-lite-int4_r32-bnb4-text-encoder",
+    "preview": "black-forest-labs--FLUX.1-schnell.jpg",
+    "extras": "sampler: Default, cfg_scale: 3.5",
+    "desc": "Nunchaku-Lite quantization using precompiled Kernels",
+    "size": 10.95,
+    "date": "2026 July"
+  },
+  "BFL FLUX.1 Kontext Nunchaku-Lite": {
+    "path": "lite-infer/flux.1-kontext-dev-nunchaku-lite-int4_r32-bnb4-text-encoder",
+    "preview": "black-forest-labs--FLUX.1-Kontext-dev.jpg",
+    "extras": "sampler: Default, cfg_scale: 3.5",
+    "desc": "Nunchaku-Lite quantization using precompiled Kernels",
+    "size": 10.97,
+    "date": "2026 July"
+  },
+  "BFL FLUX.1 Krea Nunchaku-Lite": {
+    "path": "lite-infer/flux.1-krea-dev-nunchaku-lite-int4_r32-bnb4-text-encoder",
+    "preview": "black-forest-labs--FLUX.1-Krea-dev.jpg",
+    "extras": "sampler: Default, cfg_scale: 4.5",
+    "desc": "Nunchaku-Lite quantization using precompiled Kernels",
+    "size": 10.97,
+    "date": "2026 July"
+  },
+  "Qwen-Image Nunchaku-Lite": {
+    "path": "lite-infer/Qwen-Image-nunchaku-lite-int4_r32-bnb4-text-encoder",
+    "preview": "Qwen--Qwen-Image.jpg",
+    "desc": "Nunchaku-Lite quantization using precompiled Kernels",
+    "size": 16.81,
+    "date": "2026 July"
+  },
+  "Qwen-Image-Edit-2509 Nunchaku-Lite": {
+    "path": "lite-infer/qwen-image-edit-2509-nunchaku-lite-int4_r32-bnb4-text-encoder",
+    "preview": "Qwen--Qwen-Image-Edit-2509.jpg",
+    "desc": "Nunchaku-Lite quantization using precompiled Kernels",
+    "size": 16.81,
+    "date": "2026 July"
+  },
+  "Krea 2 Turbo Nunchaku-Lite": {
+    "path": "lite-infer/krea-2-turbo-nunchaku-lite-int4_r32-bnb4-text-encoder",
+    "preview": "CalamitousFelicitousness--Krea-2-Turbo-Diffusers.jpg",
+    "desc": "Nunchaku-Lite quantization using precompiled Kernels",
+    "size": 10.32,
+    "date": "2026 August"
+  },
+  "BFL FLUX.2 Klein Base 4B Nunchaku-Lite": {
+    "path": "lite-infer/flux.2-klein-4b-nunchaku-lite-int4_r32-bnb4-text-encoder",
+    "preview": "black-forest-labs--FLUX.2-klein-base-4B.jpg",
+    "desc": "Nunchaku-Lite quantization using precompiled Kernels",
+    "size": 4.87,
+    "date": "2026 August"
+  },
+  "BFL FLUX.2 Klein Base 9B Nunchaku-Lite": {
+    "path": "lite-infer/flux.2-klein-9b-nunchaku-lite-int4_r32-bnb4-text-encoder",
+    "preview": "black-forest-labs--FLUX.2-klein-base-9B.jpg",
+    "desc": "Nunchaku-Lite quantization using precompiled Kernels",
+    "size": 10.92,
+    "date": "2026 August"
+  },
+  "MiniMaxAI MiniMax-H3 Nunchaku-Lite": {
+    "path": "rootonchair/MiniMax-H3-nunchaku-lite-int4",
+    "preview": "MiniMaxAI--MiniMax-H3.jpg",
+    "desc": "Nunchaku-Lite quantization using precompiled Kernels",
+    "size": 23.70,
+    "date": "2026 September"
   }
 }

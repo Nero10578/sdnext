@@ -29,19 +29,21 @@ def html_head():
         else:
             head += f'<script type="text/javascript" src="{webpath(script_js)}"></script>\n'
     added = []
-    for script in scripts_manager.list_scripts('javascript', ".js"):
+    scripts = []
+    scripts += scripts_manager.list_scripts('javascript', ".js")
+    scripts += scripts_manager.list_scripts('javascript', ".mjs")
+    scripts += scripts_manager.list_scripts('dist', ".mjs")
+    for script in scripts:
         if script.filename in main or script.filename in skip:
             continue
-        if '.esm' in script.filename or '.mjs' in script.filename:
+        if ('.esm' in script.filename) or ('.mjs' in script.filename):
             head += f'<script type="module" src="{webpath(script.path)}"></script>\n'
         else:
             head += f'<script type="text/javascript" defer src="{webpath(script.path)}"></script>\n'
         added.append(script.path)
-    for script in scripts_manager.list_scripts('javascript', ".mjs"):
-        head += f'<script type="module" src="{webpath(script.path)}"></script>\n'
-        added.append(script.path)
     added = [a.replace(script_path, '').replace('\\', '/') for a in added]
-    # log.debug(f'Adding JS scripts: {added}')
+    added = [a.replace('extensions-builtin/', '') for a in added]
+    log.debug(f'UI scripts: {added}')
     return head
 
 
@@ -65,7 +67,7 @@ def html_login():
 
 def html_css(css: list[str]):
     def stylesheet(fn):
-        return f'<link rel="stylesheet" property="stylesheet" href="{webpath(fn)}">'
+        return f'<link rel="stylesheet" property="stylesheet" href="{webpath(fn)}">\n'
 
     head = ''
     for cssfile in css:
@@ -77,37 +79,59 @@ def html_css(css: list[str]):
         if not os.path.isfile(cssfile):
             continue
         head += stylesheet(cssfile)
+    for cssfile in scripts_manager.list_files_with_name("dist/style.css"):
+        if not os.path.isfile(cssfile):
+            continue
+        head += stylesheet(cssfile)
 
     usercss = os.path.join(data_path, "user.css") if os.path.exists(os.path.join(data_path, "user.css")) else None
-    if shared.opts.theme_type == 'Standard':
-        # themecss = os.path.join(script_path, 'javascript', f"{shared.opts.gradio_theme}.css")
-        themecss = os.path.join(script_path, 'ui', 'css', f"{shared.opts.gradio_theme}.css")
-        if os.path.exists(themecss):
-            head += stylesheet(themecss)
-            log.debug(f'UI theme: css="{themecss}" base="{css}" user="{usercss}"')
+
+    if shared.cmd_opts.theme is not None:
+        if shared.cmd_opts.theme.lower().startswith('standard'):
+            shared.opts.theme_type = 'Standard'
+        elif shared.cmd_opts.theme.lower().startswith('modern'):
+            shared.opts.theme_type = 'Modern'
         else:
-            log.error(f'UI theme: css="{themecss}" path="{os.getcwd()}" not found')
+            shared.opts.theme_type = 'None'
+
+    if shared.opts.theme_type == 'Standard':
+        if shared.opts.gradio_theme == 'Default':
+            shared.opts.gradio_theme = 'black-teal'
+        themecss = os.path.join(script_path, 'ui', 'css', f"{shared.opts.gradio_theme}.css")
+        if not os.path.exists(themecss):
+            log.error(f'UI theme: type={shared.opts.theme_type} css="{themecss}" path="{os.getcwd()}" not found')
+            shared.opts.gradio_theme = 'black-teal'
+        themecss = os.path.join(script_path, 'ui', 'css', f"{shared.opts.gradio_theme}.css")
+        head += stylesheet(themecss)
+        log.info(f'UI theme: type={shared.opts.theme_type} css="{themecss}" base="{css}" user="{usercss}"')
+
     elif shared.opts.theme_type == 'Modern':
+        if shared.opts.gradio_theme == 'black-teal':
+            shared.opts.gradio_theme = 'Default'
         theme_folder = next((e.path for e in extensions.extensions if e.name == 'sdnext-modernui'), None)
         themecss = os.path.join(theme_folder or '', 'themes', f'{shared.opts.gradio_theme}.css')
-        if os.path.exists(themecss):
-            head += stylesheet(themecss)
-            log.debug(f'UI theme: css="{themecss}" base="{css}" user="{usercss}"')
-        else:
-            log.error(f'UI theme: css="{themecss}" not found')
+        if not os.path.exists(themecss):
+            log.error(f'UI theme: type={shared.opts.theme_type} css="{themecss}" not found')
+            shared.opts.gradio_theme = 'Default'
+        themecss = os.path.join(theme_folder or '', 'themes', f'{shared.opts.gradio_theme}.css')
+        head += stylesheet(themecss)
+        log.info(f'UI theme: type={shared.opts.theme_type} css="{themecss}" base="{css}" user="{usercss}"')
+
     if usercss is not None:
         head += stylesheet(usercss)
+
     return head
 
 
 def reload_javascript():
     title = '<title>SD.Next</title>'
-    manifest = f'<link rel="manifest" href="{webpath(os.path.join(script_path, "ui", "manifest", "manifest.json"))}">'
+    # manifest = f'<link rel="manifest" href="{webpath(os.path.join(script_path, "ui", "manifest", "manifest.json"))}">'
+    manifest = '<link rel="manifest" href="manifest">'
     login = html_login()
     js = html_head()
 
     css_files: list[str] = []
-    if (css_base := theme.reload_gradio_theme()) is not None:
+    if (css_base := theme.reload_gradio_theme(shared.opts, shared.cmd_opts)) is not None:
         css_files.append(css_base)
     css_files.append("timesheet.css")
 

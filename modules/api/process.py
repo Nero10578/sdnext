@@ -4,6 +4,7 @@ from fastapi.responses import JSONResponse
 from fastapi.exceptions import HTTPException
 from modules.api.helpers import decode_base64_to_image, encode_pil_to_base64
 from modules import errors, shared, postprocessing
+from modules.ui_common import infotext_to_html
 from modules.api import models, helpers
 
 
@@ -20,12 +21,17 @@ class ResPreprocess(BaseModel):
     model: str = Field(default='', title="Model", description="The processor model used")
     image: str = Field(default='', title="Image", description="The processed image in base64 format")
 
+
 class ReqMask(BaseModel):
     image: str = Field(title="Image", description="The base64 encoded image")
     type: str = Field(title="Mask type", description="Type of masking image to return")
     mask: str | None = Field(title="Mask", description="If optional mask image is not provided auto-masking will be performed")
     model: str | None = Field(title="Model", description="The model to use for preprocessing")
     params: dict | None = Field(default={}, title="Settings", description="Preprocessor settings")
+
+class ResMask(BaseModel):
+    mask: str = Field(default='', title="Image", description="The processed image in base64 format")
+
 
 class ReqFace(BaseModel):
     image: str = Field(title="Image", description="The base64 encoded image")
@@ -38,8 +44,6 @@ class ResFace(BaseModel):
     images: list[str] = Field(title="Image", description="The base64 encoded images of detected faces")
     scores: list[float] = Field(title="Scores", description="The scores of the detected faces")
 
-class ResMask(BaseModel):
-    mask: str = Field(default='', title="Image", description="The processed image in base64 format")
 
 class ItemPreprocess(BaseModel):
     name: str = Field(title="Name", description="Preprocessor name")
@@ -70,12 +74,13 @@ class APIProcess:
         global processor # pylint: disable=global-statement
         from modules.control import processors
         processors_list = list(processors.config)
-        if req.model not in processors_list:
+        model = processors.aliases.get(req.model, req.model)
+        if model not in processors_list:
             return JSONResponse(status_code=400, content={"error": f"Processor model not found: id={req.model}"})
         image = decode_base64_to_image(req.image)
-        if processor is None or processor.processor_id != req.model:
+        if processor is None or processor.processor_id != model:
             with self.queue_lock:
-                processor = processors.Processor(req.model)
+                processor = processors.Processor(model)
         for k, v in (req.params or {}).items():
             if k not in processors.config[processor.processor_id]['params']:
                 return JSONResponse(status_code=400, content={"error": f"Processor invalid parameter: id={req.model} {k}={v}"})
@@ -188,6 +193,7 @@ class APIProcess:
                 strength=req.detailer_strength if req.detailer_strength is not None else 0.3,
                 resolution=req.detailer_resolution if req.detailer_resolution is not None else 1024,
                 seed=req.seed if req.seed is not None else -1,
+                classes=req.detailer_classes if req.detailer_classes is not None else None,
                 overrides=overrides,
             )
 
@@ -215,51 +221,41 @@ class APIProcess:
         seed = req.seed or -1
         seed = processing_helpers.get_fixed_seed(seed)
         prompt = ''
-        if req.type in ('text', 'image'):
-            from modules.scripts_manager import scripts_txt2img
-            default_model = 'google/gemma-3-4b-it' if req.type == 'image' else 'google/gemma-3-1b-it'
-            model = default_model if req.model is None or len(req.model) < 4 else req.model
-            instance = [s for s in scripts_txt2img.scripts if 'prompt_enhance.py' in s.filename][0]
-            prompt = instance.enhance(
-                model=model,
-                prompt=req.prompt,
-                system=req.system_prompt,
-                prefix=req.prefix,
-                suffix=req.suffix,
-                sample=req.do_sample,
-                min_tokens=req.min_tokens,
-                max_tokens=req.max_tokens,
-                temperature=req.temperature,
-                penalty=req.repetition_penalty,
-                top_k=req.top_k,
-                top_p=req.top_p,
-                thinking=req.thinking,
-                keep_thinking=req.keep_thinking,
-                use_vision=req.use_vision,
-                prefill=req.prefill or '',
-                keep_prefill=req.keep_prefill,
-                image=decode_base64_to_image(req.image) if req.image else None,
-                seed=seed,
-                nsfw=req.nsfw,
-                custom_args=req.custom_args,
-                process_words=req.process_words,
-                semantic_threshold=req.semantic_threshold,
-                embedding_similarity=req.embedding_similarity,
-                use_openai=req.use_openai
-            )
-        elif req.type == 'video':
-            from modules.ui_video_vlm import enhance_prompt
-            model = 'Google Gemma 3 4B' if req.model is None or len(req.model) < 4 else req.model
-            prompt = enhance_prompt(
-                enable=True,
-                image=decode_base64_to_image(req.image),
-                prompt=req.prompt,
-                model=model,
-                system_prompt=req.system_prompt,
-                nsfw=req.nsfw,
-            )
-        else:
-            raise HTTPException(status_code=400, detail="prompt enhancement: invalid type")
+        from modules.scripts_manager import scripts_control
+        default_model = 'google/gemma-3-4b-it' if req.type == 'image' else 'google/gemma-3-1b-it'
+        model = default_model if req.model is None or len(req.model) < 4 else req.model
+        instance = [s for s in scripts_control.scripts if 'prompt_enhance_ext.py' in s.filename]
+        if len(instance) == 0:
+            raise HTTPException(status_code=500, detail="Prompt enhancement script not found")
+        instance = instance[0]
+        decoded = decode_base64_to_image(req.image) if req.image else None
+        prompt = instance.enhance(
+            model=model,
+            prompt=req.prompt,
+            system=req.system_prompt,
+            prefix=req.prefix,
+            suffix=req.suffix,
+            sample=req.do_sample,
+            min_tokens=req.min_tokens,
+            max_tokens=req.max_tokens,
+            temperature=req.temperature,
+            penalty=req.repetition_penalty,
+            top_k=req.top_k,
+            top_p=req.top_p,
+            thinking=req.thinking,
+            keep_thinking=req.keep_thinking,
+            use_vision=req.use_vision,
+            prefill=req.prefill or '',
+            keep_prefill=req.keep_prefill,
+            image=decoded,
+            seed=seed,
+            nsfw=req.nsfw,
+            custom_args=req.custom_args,
+            process_words=req.process_words,
+            semantic_threshold=req.semantic_threshold,
+            embedding_similarity=req.embedding_similarity,
+            use_openai=req.use_openai
+        )
         res = models.ResPromptEnhance(prompt=prompt, seed=seed)
         return res
 
@@ -270,7 +266,8 @@ class APIProcess:
         Returns model repository IDs with capability flags indicating vision
         (image-conditioned enhancement) and thinking (reasoning mode) support.
         """
-        from scripts.prompt_enhance import Options, is_vision_model, is_thinking_model # pylint: disable=no-name-in-module
+        from scripts.prompt_enhance.options import Options
+        from scripts.prompt_enhance.helpers import is_vision_model, is_thinking_model
         result = []
         for repo in Options.models.keys():
             result.append({
@@ -293,7 +290,12 @@ class APIProcess:
         reqDict['image'] = helpers.decode_base64_to_image(reqDict['image'])
         with self.queue_lock:
             result = postprocessing.run_extras(extras_mode=0, image_folder="", input_dir="", output_dir="", video="", save_output=False, script_args=script_args, **reqDict)
-        return models.ResProcessImage(image=helpers.encode_pil_to_base64(result[0][0]), html_info=result[2])
+        if len(result) != 4:
+            raise HTTPException(status_code=500, detail="Invalid processing response")
+        outputs, _video, info, _params = result
+        if outputs is None or len(outputs) == 0:
+            raise HTTPException(status_code=500, detail="Invalid processing response")
+        return models.ResProcessImage(image=helpers.encode_pil_to_base64(outputs[0]), html_info=info)
 
     def extras_batch_images_api(self, req: models.ReqProcessBatch):
         """Upscale or postprocess a batch of images using the configured upscaler pipeline."""
@@ -302,4 +304,9 @@ class APIProcess:
         image_folder = [helpers.decode_base64_to_image(x.data) for x in image_list]
         with self.queue_lock:
             result = postprocessing.run_extras(extras_mode=1, image_folder=image_folder, image="", input_dir="", output_dir="", video="", save_output=False, script_args=script_args, **reqDict)
-        return models.ResProcessBatch(images=list(map(helpers.encode_pil_to_base64, result[0])), html_info=result[2])
+        if len(result) != 4:
+            raise HTTPException(status_code=500, detail="Invalid processing response")
+        outputs, _video, info, _params = result
+        if outputs is None or len(outputs) == 0:
+            raise HTTPException(status_code=500, detail="Invalid processing response")
+        return models.ResProcessBatch(images=list(map(helpers.encode_pil_to_base64, outputs)), html_info=infotext_to_html(info))

@@ -13,8 +13,7 @@ def load_qwen(checkpoint_info, diffusers_load_config=None):
     sd_models.hf_auth_check(checkpoint_info)
     transformer = None
 
-    load_args, _quant_args = model_quant.get_dit_args(diffusers_load_config, module='Model')
-    log.debug(f'Load model: type=Qwen model="{checkpoint_info.name}" repo="{repo_id}" offload={shared.opts.diffusers_offload_mode} dtype={devices.dtype} args={load_args}')
+    log.debug(f'Load model: type=Qwen model="{checkpoint_info.name}" repo="{repo_id}" offload={shared.opts.diffusers_offload_mode} dtype={devices.dtype} args={diffusers_load_config}')
 
     if '2509' in repo_id or '2511' in repo_id:
         cls_name = diffusers.QwenImageEditPlusPipeline
@@ -75,6 +74,8 @@ def load_qwen(checkpoint_info, diffusers_load_config=None):
 
     if repo_id is None or repo_id.lower() == 'none':
         return None
+
+    load_args, _quant_args = model_quant.get_dit_args(diffusers_load_config, module='Model')
     repo_id, repo_subfolder = qwen.check_qwen_pruning(repo_id, repo_subfolder)
     if repo_subfolder is not None and repo_subfolder.startswith('nunchaku'):
         repo_subfolder = None
@@ -89,11 +90,19 @@ def load_qwen(checkpoint_info, diffusers_load_config=None):
     pipe.task_args = {
         'output_type': 'np',
     }
+    pipe.patch_size = 2 # latents pack into 2x2 patches and the pipeline floors sizes to vae_scale_factor * 2
     if 'Layered' in repo_id:
         pipe.task_args['use_en_prompt'] = True
         pipe.task_args['cfg_normalize'] = False
         pipe.task_args['layers'] = shared.opts.model_qwen_layers
         pipe.task_args['resolution'] = 640
+    edit_rule = {'rule': {'kind': 'area', 'area': 1024 * 1024, 'multiple': 32, 'round': 'nearest'}, 'output_area': 1024 * 1024} # calculate_dimensions for the VAE copy
+    if cls_name == diffusers.QwenImageEditPlusPipeline:
+        pipe.max_condition_images = 4 # Qwen-Image-Edit typically uses 4 condition images
+        pipe.condition_image_rule = edit_rule # its vision encoder copy is 384 * 384 of the same picture
+    elif cls_name == diffusers.QwenImageEditPipeline:
+        pipe.max_condition_images = 1 # one image slot in its prompt template
+        pipe.condition_image_rule = edit_rule
 
     generic.load_vae_override(pipe, diffusers_load_config)
 
