@@ -272,6 +272,11 @@ def setup_logging(debug=None, trace=None, filename=None):
 
     level = logging.DEBUG if (debug or trace) else logging.INFO
     log.setLevel(logging.DEBUG) # log to file is always at level debug for facility `sd`
+    # file log level, default DEBUG; set SD_LOG_LEVEL=INFO/WARNING/ERROR to keep debug details (e.g. prompt text) out of the log file
+    file_level_name = os.environ.get('SD_LOG_LEVEL', 'DEBUG').strip().upper()
+    file_level = getattr(logging, file_level_name, None)
+    if not isinstance(file_level, int):
+        file_level = logging.DEBUG
     log.print = rprint
 
     theme = load_console_theme()
@@ -308,7 +313,7 @@ def setup_logging(debug=None, trace=None, filename=None):
 
     fh = FileBuffer(log_file)
     fh.addFilter(log_filter)
-    fh.setLevel(logging.DEBUG)
+    fh.setLevel(file_level)
     log.addHandler(fh)
 
     if not log_rolled and debug and not log_filename:
